@@ -944,15 +944,23 @@ impl WlgifApp {
             Self::draw_ann_shape(&painter, &preview, &to_screen, scale);
         }
 
-        // Inline text editor at the clicked anchor.
+        // Inline text editor at the clicked anchor (image coords → screen).
+        // `ui.put` gives the widget exactly the allocated rect, so size it
+        // from the laid-out text — it grows as you type.
         if let Some(tp) = self.text_pos {
             let mut buf = std::mem::take(&mut self.text_buf);
             let size = (annotate::text_size(self.stroke_w) * scale).max(8.0);
-            let anchor = Pos2::new(tp[0], tp[1]);
-            let rect = Rect::from_min_size(anchor + Vec2::new(-2.0, -2.0), Vec2::splat(4.0));
-            let te = egui::TextEdit::singleline(&mut buf)
-                .font(FontId::proportional(size))
-                .desired_width(280.0);
+            let font = FontId::proportional(size);
+            let galley = ctx.fonts_mut(|f| {
+                f.layout_no_wrap(buf.clone(), font.clone(), Color32::WHITE)
+            });
+            let anchor = to_screen(tp);
+            let box_size = Vec2::new(
+                galley.size().x.max(60.0) + 12.0,
+                galley.size().y.max(size) + 10.0,
+            );
+            let rect = Rect::from_min_size(anchor + Vec2::new(-4.0, -4.0), box_size);
+            let te = egui::TextEdit::singleline(&mut buf).font(font);
             let resp = ui.put(rect, te);
             if self.text_focus_once {
                 resp.request_focus();
