@@ -8,6 +8,7 @@
 /// Annotation tools.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
+    Move,
     Rect,
     Ellipse,
     Arrow,
@@ -21,6 +22,7 @@ impl Tool {
     /// Short label for the toolbar button.
     pub fn label(self) -> &'static str {
         match self {
+            Tool::Move => "移动",
             Tool::Rect => "矩形",
             Tool::Ellipse => "椭圆",
             Tool::Arrow => "箭头",
@@ -32,7 +34,8 @@ impl Tool {
     }
 
     /// All tools in toolbar order.
-    pub const ALL: [Tool; 7] = [
+    pub const ALL: [Tool; 8] = [
+        Tool::Move,
         Tool::Rect,
         Tool::Ellipse,
         Tool::Arrow,
@@ -226,6 +229,7 @@ fn draw_shape(buf: &mut [u8], width: usize, height: usize, s: &Shape, font: Opti
                 draw_text(buf, width, height, *anchor, &s.text, s.color, s.stroke, font);
             }
         }
+        Tool::Move => {}
         Tool::Blur => {}
     }
 }

@@ -194,6 +194,10 @@ struct WlgifApp {
     stroke_w: f32,
     /// Current drag in image coordinates (start, end).
     drag: Option<([f32; 2], [f32; 2])>,
+    /// Index of the shape grabbed by the move tool, and the grab offset
+    /// (shape anchor minus grab point, image coordinates).
+    move_sel: Option<usize>,
+    move_grab: Option<[f32; 2]>,
     /// Pencil trail while dragging (image coordinates).
     drag_points: Vec<[f32; 2]>,
     /// Text being placed (image coordinates); `Some` opens the inline editor.
@@ -279,6 +283,8 @@ impl WlgifApp {
             stroke_w: 3.0,
             drag: None,
             drag_points: Vec::new(),
+            move_sel: None,
+            move_grab: None,
             text_pos: None,
             text_buf: String::new(),
             text_focus_once: false,
@@ -836,6 +842,8 @@ impl WlgifApp {
         self.text_pos = None;
         self.text_buf.clear();
         self.img_tex = None;
+        self.move_sel = None;
+        self.move_grab = None;
         self.tool = Tool::Rect;
         self.annotating = true;
         *self.job.lock().unwrap() = JobState::idle();
@@ -849,6 +857,8 @@ impl WlgifApp {
                     if t != Tool::Text {
                         self.commit_text();
                     }
+                    self.move_sel = None;
+                    self.move_grab = None;
                     self.tool = t;
                 }
             }
@@ -934,7 +944,7 @@ impl WlgifApp {
         );
 
         // Input (may push/undo shapes, save, or leave the editor).
-        self.handle_annotate_input(ui, dest, scale);
+        self.handle_annotate_input(ui, area, dest, scale);
 
         // Committed shapes + live drag preview.
         for s in self.shapes.iter() {
@@ -942,6 +952,19 @@ impl WlgifApp {
         }
         if let Some(preview) = self.preview_shape() {
             Self::draw_ann_shape(&painter, &preview, &to_screen, scale);
+        }
+
+        // Outline the shape grabbed by the move tool.
+        if let Some(i) = self.move_sel
+            && i < self.shapes.len()
+        {
+            let b = Self::sel_bbox(&self.shapes[i]);
+            let pad = 6.0;
+            let r = Rect::from_two_pos(
+                to_screen([b[0] - pad, b[1] - pad]),
+                to_screen([b[2] + pad, b[3] + pad]),
+            );
+            painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
         }
 
         // Inline text editor at the clicked anchor (image coords → screen).
@@ -975,7 +998,13 @@ impl WlgifApp {
     }
 
     /// Pointer and keyboard handling for the annotation canvas.
-    fn handle_annotate_input(&mut self, ui: &mut egui::Ui, dest: Rect, scale: f32) {
+    fn handle_annotate_input(
+        &mut self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        dest: Rect,
+        scale: f32,
+    ) {
         let ctx = ui.ctx();
         let (iw, ih) = (self.edit_w.max(1) as f32, self.edit_h.max(1) as f32);
         let to_image = move |p: Pos2| [
@@ -1013,10 +1042,14 @@ impl WlgifApp {
             }
         }
 
-        let pressed = ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
-        let down = ctx.input(|i| i.pointer.button_down(PointerButton::Primary));
-        let released = ctx.input(|i| i.pointer.button_released(PointerButton::Primary));
         let pos = ctx.input(|i| i.pointer.interact_pos());
+        // Only pointer events inside the canvas count: a press on a toolbar
+        // button must not start drawing (the tool switch happens on release).
+        let on_canvas = pos.is_some_and(|p| area.contains(p));
+        let pressed =
+            ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary)) && on_canvas;
+        let down = ctx.input(|i| i.pointer.button_down(PointerButton::Primary)) && on_canvas;
+        let released = ctx.input(|i| i.pointer.button_released(PointerButton::Primary));
 
         if self.tool == Tool::Text {
             if pressed && let Some(p) = pos {
@@ -1024,6 +1057,35 @@ impl WlgifApp {
                 self.text_pos = Some(to_image(p));
                 self.text_buf.clear();
                 self.text_focus_once = true;
+            }
+            return;
+        }
+
+        // Move tool: grab the topmost shape under the cursor and drag it.
+        if self.tool == Tool::Move {
+            let tol = (10.0 / scale).max(4.0);
+            if pressed && let Some(p) = pos {
+                let ip = to_image(p);
+                self.move_sel = self.hit_test(ip, tol, ctx);
+                if let Some(i) = self.move_sel {
+                    let a = self.shapes[i].points[0];
+                    self.move_grab = Some([a[0] - ip[0], a[1] - ip[1]]);
+                }
+            }
+            if down
+                && let Some(p) = pos
+                && let (Some(i), Some(g)) = (self.move_sel, self.move_grab)
+                && i < self.shapes.len()
+            {
+                let ip = to_image(p);
+                for pt in self.shapes[i].points.iter_mut() {
+                    pt[0] = ip[0] + g[0];
+                    pt[1] = ip[1] + g[1];
+                }
+            }
+            if released {
+                self.move_sel = None;
+                self.move_grab = None;
             }
             return;
         }
@@ -1042,11 +1104,83 @@ impl WlgifApp {
                 self.drag_points.push(ip);
             }
         }
-        if released && let Some((a, _)) = self.drag.take() {
-            let b = pos.map(to_image).unwrap_or(a);
+        if released && let Some((a, last)) = self.drag.take() {
+            // A drag may end over the toolbar or outside the image: keep the
+            // last on-canvas position in that case.
+            let b = pos
+                .filter(|p| area.contains(*p))
+                .map(to_image)
+                .unwrap_or(last);
             self.push_shape(a, b);
             self.drag_points.clear();
         }
+    }
+
+    /// Topmost shape under `p` (image coordinates), or `None`. Blur regions
+    /// are skipped: their pixels are baked into the image and cannot move.
+    fn hit_test(&self, p: [f32; 2], tol: f32, ctx: &egui::Context) -> Option<usize> {
+        for (i, s) in self.shapes.iter().enumerate().rev() {
+            let hit = match s.tool {
+                Tool::Text => {
+                    let size = annotate::text_size(s.stroke);
+                    let w = ctx
+                        .fonts_mut(|f| {
+                            f.layout_no_wrap(
+                                s.text.clone(),
+                                FontId::proportional(size),
+                                Color32::WHITE,
+                            )
+                            .size()
+                            .x
+                        })
+                        .max(4.0);
+                    let r = Rect::from_min_size(
+                        Pos2::new(s.points[0][0] - tol, s.points[0][1] - tol),
+                        Vec2::new(w + 2.0 * tol, size * 1.3 + 2.0 * tol),
+                    );
+                    r.contains(Pos2::new(p[0], p[1]))
+                }
+                Tool::Line | Tool::Arrow | Tool::Pencil => s
+                    .points
+                    .windows(2)
+                    .any(|w| dist_point_seg(p, w[0], w[1]) < tol + s.stroke * 0.5),
+                Tool::Rect | Tool::Ellipse | Tool::Blur => {
+                    if s.points.len() >= 2 {
+                        rect_corners_img(s.points[0], s.points[1])
+                            .windows(2)
+                            .any(|w| dist_point_seg(p, w[0], w[1]) < tol + s.stroke * 0.5)
+                    } else {
+                        false
+                    }
+                }
+                Tool::Move => false,
+            };
+            if hit {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Bounding box `[x0, y0, x1, y1]` of a shape in image coordinates
+    /// (text gets an estimated extent).
+    fn sel_bbox(s: &AnnShape) -> [f32; 4] {
+        let mut x0 = f32::INFINITY;
+        let mut y0 = f32::INFINITY;
+        let mut x1 = f32::NEG_INFINITY;
+        let mut y1 = f32::NEG_INFINITY;
+        for p in &s.points {
+            x0 = x0.min(p[0]);
+            y0 = y0.min(p[1]);
+            x1 = x1.max(p[0]);
+            y1 = y1.max(p[1]);
+        }
+        if s.tool == Tool::Text {
+            let size = annotate::text_size(s.stroke);
+            x1 = x1.max(x0 + s.text.chars().count() as f32 * size * 0.55);
+            y1 = y1.max(y0 + size * 1.2);
+        }
+        [x0, y0, x1, y1]
     }
 
     /// Commit the finished drag as a shape.
@@ -1206,6 +1340,7 @@ impl WlgifApp {
                     );
                 }
             }
+            Tool::Move => {}
             Tool::Blur => {
                 // Committed blurs are baked into the texture; just outline
                 // the region so it stays visible.
@@ -1311,6 +1446,8 @@ impl WlgifApp {
         self.text_buf.clear();
         self.drag = None;
         self.drag_points.clear();
+        self.move_sel = None;
+        self.move_grab = None;
     }
 
     /// Render the annotated image (blurs baked in, shapes rasterized).
@@ -2078,6 +2215,25 @@ fn wait_overlay_gone(hidden: &AtomicBool) {
     }
     // Let the compositor present a frame without the overlay on top.
     std::thread::sleep(Duration::from_millis(300));
+}
+
+/// Closed corner list of the rect `a`→`b` (for edge hit tests).
+fn rect_corners_img(a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]> {
+    vec![a, [b[0], a[1]], b, [a[0], b[1]], a]
+}
+
+/// Distance from point `p` to segment `a`→`b`.
+fn dist_point_seg(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-9 {
+        return ((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt();
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+    let qx = a[0] + t * dx;
+    let qy = a[1] + t * dy;
+    ((p[0] - qx).powi(2) + (p[1] - qy).powi(2)).sqrt()
 }
 
 /// Capture the selected region (or the whole first output) as flat RGBA.
