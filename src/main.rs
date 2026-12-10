@@ -1,4 +1,6 @@
 mod backend;
+#[cfg(feature = "gui")]
+mod annotate;
 mod cli;
 mod config;
 mod converter;

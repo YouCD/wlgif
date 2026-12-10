@@ -9,6 +9,7 @@
 //! another tile. The capture prefers the native Wayland screencopy protocol
 //! (see [`crate::screenshot`]) and falls back to `grim`.
 
+use crate::annotate::{self, Shape as AnnShape, Tool};
 use crate::backend::{self, RecordConfig};
 use crate::converter;
 use crate::error::Error;
@@ -18,10 +19,11 @@ use anyhow::{Context, Result};
 use egui::epaint::text::{FontData, FontDefinitions, FontFamily};
 use egui::load::SizedTexture;
 use egui::{
-    Align2, Color32, ColorImage, FontId, Key, PointerButton, Pos2, Rect, RichText, Stroke,
-    StrokeKind, TextureOptions, ViewportCommand,
+    Align, Align2, Color32, ColorImage, FontId, Key, Layout, PointerButton, Pos2, Rect, RichText,
+    Stroke, StrokeKind, TextureOptions, Vec2, ViewportCommand,
 };
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -32,6 +34,19 @@ use std::time::{Duration, Instant};
 
 /// Minimum drag size (px) before a selection is accepted.
 const MIN_DRAG: f32 = 8.0;
+
+/// satty-style annotation palette (RGBA).
+const PALETTE: [[u8; 4]; 9] = [
+    [235, 54, 49, 255],  // 红
+    [255, 152, 0, 255],  // 橙
+    [255, 214, 0, 255],  // 黄
+    [76, 175, 80, 255],  // 绿
+    [0, 188, 212, 255],  // 青
+    [33, 150, 243, 255], // 蓝
+    [156, 39, 176, 255], // 紫
+    [255, 255, 255, 255], // 白
+    [0, 0, 0, 255],      // 黑
+];
 
 /// Decoded animation for the in-app preview: RGBA frames as
 /// `(width, height, pixels)` plus the per-frame delay in seconds.
@@ -157,6 +172,44 @@ struct WlgifApp {
     /// Set once the selection overlay has left fullscreen, so capture jobs
     /// know it is safe to grab a frame. `true` whenever no overlay is up.
     overlay_hidden: Arc<AtomicBool>,
+    /// Region screenshot in flight (screencopy thread → annotation editor).
+    shot_capturing: bool,
+    /// Result slot written by the capture thread; polled by `ui`.
+    shot_rx: Arc<Mutex<Option<Result<ShotImage, String>>>>,
+    /// The annotation editor is open (screenshot mode).
+    annotating: bool,
+    /// Original captured pixels — blur edits are rebuilt from these.
+    base_shot: Option<ShotImage>,
+    /// Base pixels with committed blurs applied: the preview texture source.
+    edit_w: usize,
+    edit_h: usize,
+    edit_rgba: Vec<u8>,
+    /// Texture of `edit_rgba`. The handle MUST be kept alive (egui frees a
+    /// texture when the last handle is dropped).
+    img_tex: Option<egui::TextureHandle>,
+    shapes: Vec<AnnShape>,
+    redo_stack: Vec<AnnShape>,
+    tool: Tool,
+    color_idx: usize,
+    stroke_w: f32,
+    /// Current drag in image coordinates (start, end).
+    drag: Option<([f32; 2], [f32; 2])>,
+    /// Pencil trail while dragging (image coordinates).
+    drag_points: Vec<[f32; 2]>,
+    /// Text being placed (image coordinates); `Some` opens the inline editor.
+    text_pos: Option<[f32; 2]>,
+    text_buf: String,
+    /// Focus the inline text editor on its first frame.
+    text_focus_once: bool,
+    /// Font bytes for rasterizing text on save (CJK preferred).
+    font_bytes: Option<Vec<u8>>,
+}
+
+/// A captured region as flat RGBA pixels (for the annotation editor).
+struct ShotImage {
+    w: usize,
+    h: usize,
+    rgba: Vec<u8>,
 }
 
 impl WlgifApp {
@@ -211,6 +264,25 @@ impl WlgifApp {
             drag_start: None,
             drag_cur: None,
             overlay_hidden: Arc::new(AtomicBool::new(true)),
+            shot_capturing: false,
+            shot_rx: Arc::new(Mutex::new(None)),
+            annotating: false,
+            base_shot: None,
+            edit_w: 0,
+            edit_h: 0,
+            edit_rgba: Vec::new(),
+            img_tex: None,
+            shapes: Vec::new(),
+            redo_stack: Vec::new(),
+            tool: Tool::Rect,
+            color_idx: 0,
+            stroke_w: 3.0,
+            drag: None,
+            drag_points: Vec::new(),
+            text_pos: None,
+            text_buf: String::new(),
+            text_focus_once: false,
+            font_bytes: default_font_bytes(),
         }
     }
 
@@ -291,12 +363,13 @@ impl WlgifApp {
     }
 
     /// Accept the finished drag rect as the region. In screenshot mode the
-    /// capture happens immediately on release — no extra click needed.
+    /// capture starts immediately — the result opens the annotation editor
+    /// (satty-style flow) instead of being saved directly.
     fn finish_selection(&mut self, drag: Rect, window: Rect) {
         if drag.width() > MIN_DRAG && drag.height() > MIN_DRAG {
             self.set_region(Some(Self::drag_to_region(drag, window, self.shot_info)));
             if self.mode == Mode::Shot {
-                self.start_recording();
+                self.start_shot_capture();
             }
         }
     }
@@ -609,6 +682,11 @@ impl WlgifApp {
     }
 
     fn start_recording(&mut self) {
+        // Screenshot mode goes through the capture → annotation-editor flow.
+        if self.mode == Mode::Shot {
+            self.start_shot_capture();
+            return;
+        }
         // A still-unedited output is a generated default: refresh it so each
         // capture lands in its own timestamped file.
         if !self.output_edited {
@@ -674,15 +752,10 @@ impl WlgifApp {
             backend_name,
         };
 
-        // Recording started from the main window means no overlay is up.
-        if !self.selecting && !self.overlay_active {
-            self.overlay_hidden.store(true, Ordering::SeqCst);
-        }
         let job = Arc::clone(&self.job);
         let stop = Arc::clone(&self.stop);
-        let hidden = Arc::clone(&self.overlay_hidden);
         std::thread::spawn(move || {
-            let result = record_and_convert(&params, &stop, &job, &hidden);
+            let result = record_and_convert(&params, &stop, &job);
             let state = match result {
                 Ok(()) => JobState {
                     phase: Phase::Done,
@@ -704,30 +777,719 @@ impl WlgifApp {
             *job.lock().unwrap() = state;
         });
     }
+
+    /// Screenshot mode: capture the selected region in the background, then
+    /// open the annotation editor with the result (satty-style flow).
+    fn start_shot_capture(&mut self) {
+        // A still-unedited output is a generated default: refresh it so each
+        // capture lands in its own timestamped file.
+        if !self.output_edited {
+            self.output = crate::config::default_output("png")
+                .to_string_lossy()
+                .into_owned();
+        }
+        let output = PathBuf::from(self.output.trim());
+        if output.extension().and_then(|e| e.to_str()) != Some("png") {
+            *self.job.lock().unwrap() = JobState {
+                phase: Phase::Error,
+                started: Instant::now(),
+                duration: 0.0,
+                progress: 0.0,
+                message: "输出文件必须是 .png".to_owned(),
+                output: None,
+            };
+            return;
+        }
+
+        let region = self.region;
+        self.shot_capturing = true;
+        *self.job.lock().unwrap() = JobState {
+            phase: Phase::Recording,
+            started: Instant::now(),
+            duration: 0.0,
+            progress: 0.0,
+            message: "正在截取…".to_owned(),
+            output: None,
+        };
+
+        let rx = Arc::clone(&self.shot_rx);
+        let hidden = Arc::clone(&self.overlay_hidden);
+        std::thread::spawn(move || {
+            // Wait for the selection overlay to leave the screen so it is
+            // not baked into the shot.
+            wait_overlay_gone(&hidden);
+            *rx.lock().unwrap() = Some(capture_region_shot(region.as_ref()));
+        });
+    }
+
+    /// Open the annotation editor with a freshly captured region.
+    fn begin_annotate(&mut self, img: ShotImage) {
+        self.shot_capturing = false;
+        self.edit_w = img.w;
+        self.edit_h = img.h;
+        self.edit_rgba = img.rgba.clone();
+        self.base_shot = Some(img);
+        self.shapes.clear();
+        self.redo_stack.clear();
+        self.drag = None;
+        self.drag_points.clear();
+        self.text_pos = None;
+        self.text_buf.clear();
+        self.img_tex = None;
+        self.tool = Tool::Rect;
+        self.annotating = true;
+        *self.job.lock().unwrap() = JobState::idle();
+    }
+
+    /// satty-style toolbar: tools, palette, thickness, undo/redo, actions.
+    fn update_annotate_toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for t in Tool::ALL {
+                if ui.selectable_label(self.tool == t, t.label()).clicked() && t != self.tool {
+                    if t != Tool::Text {
+                        self.commit_text();
+                    }
+                    self.tool = t;
+                }
+            }
+            ui.separator();
+            for (i, c) in PALETTE.iter().enumerate() {
+                let swatch = Color32::from_rgb(c[0], c[1], c[2]);
+                let mut btn = egui::Button::new(RichText::new("■").size(13.0).color(swatch));
+                if self.color_idx == i {
+                    btn = btn.stroke(Stroke::new(2.0, Color32::from_rgb(170, 170, 170)));
+                }
+                if ui.add(btn).clicked() {
+                    self.color_idx = i;
+                }
+            }
+            ui.separator();
+            Self::slider_cell(
+                ui,
+                true,
+                110.0,
+                egui::Slider::new(&mut self.stroke_w, 1.0..=24.0).text("粗细"),
+            );
+            ui.separator();
+            if ui
+                .add_enabled(!self.shapes.is_empty(), egui::Button::new("撤销"))
+                .clicked()
+            {
+                self.undo();
+            }
+            if ui
+                .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("重做"))
+                .clicked()
+            {
+                self.redo();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("取消").clicked() {
+                    self.cancel_annotate();
+                }
+                if ui.button("保存").clicked() {
+                    self.save_annotated();
+                }
+                if ui.button("复制").clicked() {
+                    self.copy_annotated();
+                }
+            });
+        });
+    }
+
+    /// The annotation canvas: captured image, shapes, drag preview and the
+    /// inline text editor.
+    fn update_annotate_canvas(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let area = ui.max_rect();
+        let painter = ui.painter().clone();
+        painter.rect_filled(area, 0.0, Color32::from_rgb(18, 18, 18));
+
+        // Fit the image into the canvas (letterboxed, centered).
+        let iw = self.edit_w.max(1) as f32;
+        let ih = self.edit_h.max(1) as f32;
+        let scale = (area.width() / iw).min(area.height() / ih).max(0.001);
+        let dest = Rect::from_center_size(area.center(), Vec2::new(iw * scale, ih * scale));
+        let to_screen = |p: [f32; 2]| {
+            Pos2::new(dest.min.x + p[0] * scale, dest.min.y + p[1] * scale)
+        };
+
+        // Preview texture (base + committed blurs), loaded once.
+        if self.img_tex.is_none() && !self.edit_rgba.is_empty() {
+            let color_image =
+                ColorImage::from_rgba_unmultiplied([self.edit_w, self.edit_h], &self.edit_rgba);
+            self.img_tex =
+                Some(ctx.load_texture("wlgif-shot", color_image, TextureOptions::NEAREST));
+        }
+        if let Some(tex) = &self.img_tex {
+            let tex = SizedTexture::from_handle(tex);
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.image(tex.id, dest, uv, Color32::WHITE);
+        }
+        painter.rect_stroke(
+            dest,
+            0.0,
+            Stroke::new(1.0, Color32::from_rgb(80, 80, 80)),
+            StrokeKind::Inside,
+        );
+
+        // Input (may push/undo shapes, save, or leave the editor).
+        self.handle_annotate_input(ui, dest, scale);
+
+        // Committed shapes + live drag preview.
+        for s in self.shapes.iter() {
+            Self::draw_ann_shape(&painter, s, &to_screen, scale);
+        }
+        if let Some(preview) = self.preview_shape() {
+            Self::draw_ann_shape(&painter, &preview, &to_screen, scale);
+        }
+
+        // Inline text editor at the clicked anchor.
+        if let Some(tp) = self.text_pos {
+            let mut buf = std::mem::take(&mut self.text_buf);
+            let size = (annotate::text_size(self.stroke_w) * scale).max(8.0);
+            let anchor = Pos2::new(tp[0], tp[1]);
+            let rect = Rect::from_min_size(anchor + Vec2::new(-2.0, -2.0), Vec2::splat(4.0));
+            let te = egui::TextEdit::singleline(&mut buf)
+                .font(FontId::proportional(size))
+                .desired_width(280.0);
+            let resp = ui.put(rect, te);
+            if self.text_focus_once {
+                resp.request_focus();
+                self.text_focus_once = false;
+            }
+            self.text_buf = buf;
+            if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                self.commit_text();
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Pointer and keyboard handling for the annotation canvas.
+    fn handle_annotate_input(&mut self, ui: &mut egui::Ui, dest: Rect, scale: f32) {
+        let ctx = ui.ctx();
+        let (iw, ih) = (self.edit_w.max(1) as f32, self.edit_h.max(1) as f32);
+        let to_image = move |p: Pos2| [
+            ((p.x - dest.min.x) / scale).clamp(0.0, iw - 1.0),
+            ((p.y - dest.min.y) / scale).clamp(0.0, ih - 1.0),
+        ];
+
+        let editing_text = self.text_pos.is_some();
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if editing_text {
+                self.text_pos = None;
+                self.text_buf.clear();
+            } else {
+                self.cancel_annotate();
+            }
+            return;
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
+            self.save_annotated();
+            return;
+        }
+        if !editing_text {
+            if ctx
+                .input(|i| i.modifiers.command && i.key_pressed(Key::Z) && !i.modifiers.shift)
+            {
+                self.undo();
+                return;
+            }
+            if ctx.input(|i| {
+                i.modifiers.command
+                    && ((i.key_pressed(Key::Z) && i.modifiers.shift) || i.key_pressed(Key::Y))
+            }) {
+                self.redo();
+                return;
+            }
+        }
+
+        let pressed = ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
+        let down = ctx.input(|i| i.pointer.button_down(PointerButton::Primary));
+        let released = ctx.input(|i| i.pointer.button_released(PointerButton::Primary));
+        let pos = ctx.input(|i| i.pointer.interact_pos());
+
+        if self.tool == Tool::Text {
+            if pressed && let Some(p) = pos {
+                self.commit_text();
+                self.text_pos = Some(to_image(p));
+                self.text_buf.clear();
+                self.text_focus_once = true;
+            }
+            return;
+        }
+
+        if pressed && let Some(p) = pos {
+            let ip = to_image(p);
+            self.drag = Some((ip, ip));
+            self.drag_points = vec![ip];
+        }
+        if down && self.drag.is_some() && let Some(p) = pos {
+            let ip = to_image(p);
+            if let Some((_, last)) = self.drag.as_mut() {
+                *last = ip;
+            }
+            if self.drag_points.last() != Some(&ip) {
+                self.drag_points.push(ip);
+            }
+        }
+        if released && let Some((a, _)) = self.drag.take() {
+            let b = pos.map(to_image).unwrap_or(a);
+            self.push_shape(a, b);
+            self.drag_points.clear();
+        }
+    }
+
+    /// Commit the finished drag as a shape.
+    fn push_shape(&mut self, a: [f32; 2], b: [f32; 2]) {
+        let color = PALETTE[self.color_idx];
+        match self.tool {
+            Tool::Pencil => {
+                if self.drag_points.len() >= 2 {
+                    self.shapes.push(AnnShape::new(
+                        Tool::Pencil,
+                        self.drag_points.clone(),
+                        color,
+                        self.stroke_w,
+                    ));
+                }
+            }
+            Tool::Text => {}
+            Tool::Blur => {
+                let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
+                let (x1, y1) = (a[0].max(b[0]), a[1].max(b[1]));
+                if x1 - x0 < 3.0 || y1 - y0 < 3.0 {
+                    return;
+                }
+                // Bake the blur into the preview pixels right away.
+                let rect = (
+                    x0.floor().max(0.0) as usize,
+                    y0.floor().max(0.0) as usize,
+                    x1.ceil() as usize,
+                    y1.ceil() as usize,
+                );
+                annotate::gaussian_blur_rect(
+                    &mut self.edit_rgba,
+                    self.edit_w,
+                    self.edit_h,
+                    rect,
+                    annotate::BLUR_SIGMA,
+                );
+                self.refresh_img_tex();
+                self.shapes.push(AnnShape::new(
+                    Tool::Blur,
+                    vec![[x0, y0], [x1, y1]],
+                    [0, 0, 0, 255],
+                    1.0,
+                ));
+            }
+            t => {
+                let dx = (b[0] - a[0]).abs();
+                let dy = (b[1] - a[1]).abs();
+                if t == Tool::Line || t == Tool::Arrow {
+                    if (dx * dx + dy * dy).sqrt() < 3.0 {
+                        return;
+                    }
+                } else if dx < 3.0 && dy < 3.0 {
+                    return;
+                }
+                self.shapes.push(AnnShape::new(t, vec![a, b], color, self.stroke_w));
+            }
+        }
+        self.redo_stack.clear();
+    }
+
+    /// The shape being dragged right now (for live preview).
+    fn preview_shape(&self) -> Option<AnnShape> {
+        let (a, b) = self.drag?;
+        let color = PALETTE[self.color_idx];
+        match self.tool {
+            Tool::Pencil => Some(AnnShape::new(
+                Tool::Pencil,
+                self.drag_points.clone(),
+                color,
+                self.stroke_w,
+            )),
+            Tool::Text => None,
+            t => Some(AnnShape::new(t, vec![a, b], color, self.stroke_w)),
+        }
+    }
+
+    /// Draw one shape with the egui painter, mirroring `annotate::render`.
+    fn draw_ann_shape(
+        painter: &egui::Painter,
+        s: &AnnShape,
+        ts: &dyn Fn([f32; 2]) -> Pos2,
+        scale: f32,
+    ) {
+        let color = Color32::from_rgba_unmultiplied(s.color[0], s.color[1], s.color[2], s.color[3]);
+        let w = (s.stroke * scale).max(1.0);
+        match s.tool {
+            Tool::Rect => {
+                if s.points.len() >= 2 {
+                    let r = Rect::from_two_pos(ts(s.points[0]), ts(s.points[1]));
+                    painter.rect_stroke(r, 0.0, Stroke::new(w, color), StrokeKind::Outside);
+                }
+            }
+            Tool::Ellipse => {
+                if s.points.len() >= 2 {
+                    let a = ts(s.points[0]);
+                    let b = ts(s.points[1]);
+                    let center = Pos2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+                    let radius = Vec2::new(
+                        ((b.x - a.x).abs() / 2.0).max(0.5),
+                        ((b.y - a.y).abs() / 2.0).max(0.5),
+                    );
+                    painter.add(egui::Shape::ellipse_stroke(
+                        center,
+                        radius,
+                        Stroke::new(w, color),
+                    ));
+                }
+            }
+            Tool::Line => {
+                if s.points.len() >= 2 {
+                    painter.line_segment(
+                        [ts(s.points[0]), ts(s.points[1])],
+                        Stroke::new(w, color),
+                    );
+                }
+            }
+            Tool::Pencil => {
+                let pts: Vec<Pos2> = s.points.iter().map(|p| ts(*p)).collect();
+                if pts.len() >= 2 {
+                    painter.line(pts, Stroke::new(w, color));
+                }
+            }
+            Tool::Arrow => {
+                if s.points.len() >= 2 {
+                    let a = s.points[0];
+                    let b = s.points[1];
+                    let dx = b[0] - a[0];
+                    let dy = b[1] - a[1];
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len < 1.0 {
+                        painter.circle_filled(ts(a), w / 2.0, color);
+                    } else {
+                        let (ux, uy) = (dx / len, dy / len);
+                        let head_len = (s.stroke * 4.0).clamp(10.0, 60.0);
+                        let head_half = head_len * 0.5;
+                        let base = [b[0] - ux * head_len * 0.6, b[1] - uy * head_len * 0.6];
+                        painter.line_segment([ts(a), ts(base)], Stroke::new(w, color));
+                        let left = [base[0] - uy * head_half, base[1] + ux * head_half];
+                        let right = [base[0] + uy * head_half, base[1] - ux * head_half];
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![ts(b), ts(left), ts(right)],
+                            color,
+                            Stroke::new(0.0, Color32::TRANSPARENT),
+                        ));
+                    }
+                }
+            }
+            Tool::Text => {
+                if let Some(anchor) = s.points.first() {
+                    painter.text(
+                        ts(*anchor),
+                        Align2::LEFT_TOP,
+                        &s.text,
+                        FontId::proportional((annotate::text_size(s.stroke) * scale).max(6.0)),
+                        color,
+                    );
+                }
+            }
+            Tool::Blur => {
+                // Committed blurs are baked into the texture; just outline
+                // the region so it stays visible.
+                if s.points.len() >= 2 {
+                    let r = Rect::from_two_pos(ts(s.points[0]), ts(s.points[1]));
+                    painter.rect_stroke(
+                        r,
+                        0.0,
+                        Stroke::new(1.5, Color32::from_rgb(140, 190, 255)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Finish the inline text editor and add the text as a shape.
+    fn commit_text(&mut self) {
+        if let Some(anchor) = self.text_pos.take() {
+            let text = std::mem::take(&mut self.text_buf);
+            if !text.trim().is_empty() {
+                let mut s = AnnShape::new(
+                    Tool::Text,
+                    vec![anchor],
+                    PALETTE[self.color_idx],
+                    self.stroke_w,
+                );
+                s.text = text;
+                self.shapes.push(s);
+                self.redo_stack.clear();
+            }
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some(s) = self.shapes.pop() {
+            let was_blur = s.tool == Tool::Blur;
+            self.redo_stack.push(s);
+            if was_blur {
+                self.rebuild_blurs();
+            }
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(s) = self.redo_stack.pop() {
+            if s.tool == Tool::Blur
+                && let Some(r) = annotate::blur_rect(&s)
+            {
+                annotate::gaussian_blur_rect(
+                    &mut self.edit_rgba,
+                    self.edit_w,
+                    self.edit_h,
+                    r,
+                    annotate::BLUR_SIGMA,
+                );
+                self.refresh_img_tex();
+            }
+            self.shapes.push(s);
+        }
+    }
+
+    /// Re-apply every blur from the original pixels (after undoing one).
+    fn rebuild_blurs(&mut self) {
+        let Some(base) = &self.base_shot else { return };
+        self.edit_rgba = base.rgba.clone();
+        for s in self.shapes.iter().filter(|s| s.tool == Tool::Blur) {
+            if let Some(r) = annotate::blur_rect(s) {
+                annotate::gaussian_blur_rect(
+                    &mut self.edit_rgba,
+                    self.edit_w,
+                    self.edit_h,
+                    r,
+                    annotate::BLUR_SIGMA,
+                );
+            }
+        }
+        self.refresh_img_tex();
+    }
+
+    /// Push `edit_rgba` into the live preview texture (in place).
+    fn refresh_img_tex(&mut self) {
+        if let Some(tex) = &mut self.img_tex {
+            let color_image =
+                ColorImage::from_rgba_unmultiplied([self.edit_w, self.edit_h], &self.edit_rgba);
+            tex.set(color_image, TextureOptions::NEAREST);
+        }
+    }
+
+    /// Leave the editor, dropping all edits.
+    fn cancel_annotate(&mut self) {
+        self.exit_editor();
+        *self.job.lock().unwrap() = JobState::idle();
+    }
+
+    fn exit_editor(&mut self) {
+        self.annotating = false;
+        self.base_shot = None;
+        self.shapes.clear();
+        self.redo_stack.clear();
+        self.img_tex = None;
+        self.text_pos = None;
+        self.text_buf.clear();
+        self.drag = None;
+        self.drag_points.clear();
+    }
+
+    /// Render the annotated image (blurs baked in, shapes rasterized).
+    fn render_annotated(&self) -> Option<Vec<u8>> {
+        let base = self.base_shot.as_ref()?;
+        Some(annotate::render(
+            self.edit_w,
+            self.edit_h,
+            &base.rgba,
+            &self.shapes,
+            self.font_bytes.as_deref(),
+        ))
+    }
+
+    /// Save the annotated image as PNG to the output path.
+    fn save_annotated(&mut self) {
+        let Some(rendered) = self.render_annotated() else {
+            return;
+        };
+        let output = PathBuf::from(self.output.trim());
+        if let Err(e) = crate::config::ensure_output_parent(&output) {
+            *self.job.lock().unwrap() = JobState {
+                phase: Phase::Error,
+                started: Instant::now(),
+                duration: 0.0,
+                progress: 0.0,
+                message: format!("创建输出目录失败: {e}"),
+                output: None,
+            };
+            return;
+        }
+        let img =
+            match image::RgbaImage::from_raw(self.edit_w as u32, self.edit_h as u32, rendered) {
+                Some(i) => i,
+                None => {
+                    *self.job.lock().unwrap() = JobState {
+                        phase: Phase::Error,
+                        started: Instant::now(),
+                        duration: 0.0,
+                        progress: 0.0,
+                        message: "标注渲染失败".to_owned(),
+                        output: None,
+                    };
+                    return;
+                }
+            };
+        match img.save(&output) {
+            Ok(()) => {
+                *self.job.lock().unwrap() = JobState {
+                    phase: Phase::Done,
+                    started: Instant::now(),
+                    duration: 0.0,
+                    progress: 0.0,
+                    message: format!("已保存 {}", output.display()),
+                    output: Some(output),
+                };
+                self.exit_editor();
+            }
+            Err(e) => {
+                *self.job.lock().unwrap() = JobState {
+                    phase: Phase::Error,
+                    started: Instant::now(),
+                    duration: 0.0,
+                    progress: 0.0,
+                    message: format!("保存失败: {e}"),
+                    output: None,
+                };
+            }
+        }
+    }
+
+    /// Copy the annotated image to the Wayland clipboard via `wl-copy`.
+    fn copy_annotated(&mut self) {
+        let Some(rendered) = self.render_annotated() else {
+            return;
+        };
+        let mut png = Vec::new();
+        use image::ImageEncoder;
+        let encoder = image::codecs::png::PngEncoder::new(&mut png);
+        if encoder
+            .write_image(
+                &rendered,
+                self.edit_w as u32,
+                self.edit_h as u32,
+                image::ExtendedColorType::Rgba8,
+            )
+            .is_err()
+        {
+            *self.job.lock().unwrap() = JobState {
+                phase: Phase::Error,
+                started: Instant::now(),
+                duration: 0.0,
+                progress: 0.0,
+                message: "PNG 编码失败".to_owned(),
+                output: None,
+            };
+            return;
+        }
+        match Command::new("wl-copy")
+            .arg("--type")
+            .arg("image/png")
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(&png);
+                }
+                let _ = child.wait();
+                *self.job.lock().unwrap() = JobState {
+                    phase: Phase::Done,
+                    started: Instant::now(),
+                    duration: 0.0,
+                    progress: 0.0,
+                    message: "已复制到剪贴板".to_owned(),
+                    output: None,
+                };
+                self.exit_editor();
+            }
+            Err(_) => {
+                *self.job.lock().unwrap() = JobState {
+                    phase: Phase::Error,
+                    started: Instant::now(),
+                    duration: 0.0,
+                    progress: 0.0,
+                    message: "找不到 wl-copy（需要安装 wl-clipboard）".to_owned(),
+                    output: None,
+                };
+            }
+        }
+    }
 }
 
 impl eframe::App for WlgifApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if self.selecting {
-            // Make *this* window cover its output. A separate overlay window
-            // opens as just another tile on tiling WMs (niri), so it can
-            // neither cover the screen nor receive drags over it.
-            if !self.overlay_active {
-                ui.ctx()
-                    .send_viewport_cmd(ViewportCommand::Fullscreen(true));
-                self.overlay_active = true;
+        // Pick up the finished region capture and open the editor.
+        if self.shot_capturing {
+            ui.ctx().request_repaint();
+            let result = self.shot_rx.lock().unwrap().take();
+            match result {
+                Some(Ok(img)) => self.begin_annotate(img),
+                Some(Err(e)) => {
+                    self.shot_capturing = false;
+                    *self.job.lock().unwrap() = JobState {
+                        phase: Phase::Error,
+                        started: Instant::now(),
+                        duration: 0.0,
+                        progress: 0.0,
+                        message: format!("截图失败: {e}"),
+                        output: None,
+                    };
+                }
+                None => {}
             }
-            egui::CentralPanel::default().show(ui, |ui| self.update_overlay(ui, frame));
-            return;
         }
-        if self.overlay_active {
-            // Selection finished or cancelled: leave fullscreen.
+
+        // Make *this* window cover its output while selecting or annotating.
+        // A separate overlay window opens as just another tile on tiling WMs
+        // (niri), so it can neither cover the screen nor receive drags over it.
+        let want_fullscreen = self.selecting || self.annotating;
+        if want_fullscreen && !self.overlay_active {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            self.overlay_active = true;
+        }
+        if !want_fullscreen && self.overlay_active {
+            // Selection finished or cancelled: leave fullscreen. Capture
+            // jobs may now grab a frame (after the settle delay in
+            // `wait_overlay_gone`).
             ui.ctx()
                 .send_viewport_cmd(ViewportCommand::Fullscreen(false));
             self.overlay_active = false;
-            // Capture jobs may now grab a frame (after the settle delay in
-            // `wait_overlay_gone`).
             self.overlay_hidden.store(true, Ordering::SeqCst);
+        }
+
+        if self.selecting {
+            egui::CentralPanel::default().show(ui, |ui| self.update_overlay(ui, frame));
+            return;
+        }
+        if self.annotating {
+            egui::Panel::top("ann_toolbar").show(ui, |ui| {
+                self.update_annotate_toolbar(ui);
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                self.update_annotate_canvas(ui);
+            });
+            return;
         }
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1238,14 +2000,7 @@ fn record_and_convert(
     params: &CaptureJob,
     stop: &Arc<AtomicBool>,
     job: &Arc<Mutex<JobState>>,
-    overlay_hidden: &AtomicBool,
 ) -> Result<()> {
-    // Screenshots are a single frame: no recording backend involved.
-    if params.mode == Mode::Shot {
-        wait_overlay_gone(overlay_hidden);
-        return capture_and_save(params);
-    }
-
     crate::config::ensure_output_parent(&params.output)
         .with_context(|| format!("failed to create output directory for {}", params.output.display()))?;
 
@@ -1317,32 +2072,38 @@ fn wait_overlay_gone(hidden: &AtomicBool) {
     std::thread::sleep(Duration::from_millis(300));
 }
 
-/// Capture the region (or the whole first output) as a single frame and
-/// save it as a PNG. Uses the native screencopy protocol directly — no
-/// recording backend and no ffmpeg involved.
-fn capture_and_save(params: &CaptureJob) -> Result<()> {
-    let mut caps = screenshot::Capture::new()
-        .map_err(|e| anyhow::anyhow!("failed to connect to compositor: {e}"))?;
-    let outputs = caps.outputs();
-    if outputs.is_empty() {
-        anyhow::bail!("compositor reports no outputs");
+/// Capture the selected region (or the whole first output) as flat RGBA.
+/// Used by the screenshot → annotation-editor flow.
+fn capture_region_shot(region: Option<&Region>) -> Result<ShotImage, String> {
+    let mut caps = screenshot::Capture::new()?;
+    let (output, (x, y, w, h)) = screenshot::pick_output(&caps.outputs(), region)?;
+    let cap = caps.capture_output_region(&output, x, y, w, h, true)?;
+    let rgba = screenshot::to_rgba8(&cap)?;
+    Ok(ShotImage {
+        w: cap.width as usize,
+        h: cap.height as usize,
+        rgba,
+    })
+}
+
+/// Font bytes for on-save text rasterization: prefer an installed CJK font,
+/// fall back to egui's built-in fonts.
+fn default_font_bytes() -> Option<Vec<u8>> {
+    if let Some(path) = find_cjk_font()
+        && let Ok(bytes) = fs::read(&path)
+    {
+        return Some(bytes);
     }
-
-    // Output-local logical coordinates of the capture region.
-    let (output, (x, y, w, h)) = screenshot::pick_output(outputs, params.region.as_ref())
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    let cap = caps
-        .capture_output_region(&output, x, y, w, h, true)
-        .map_err(|e| anyhow::anyhow!("screenshot failed: {e}"))?;
-    let rgba = screenshot::to_rgba8(&cap).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let img =
-        image::RgbaImage::from_raw(cap.width, cap.height, rgba).context("failed to build image")?;
-    crate::config::ensure_output_parent(&params.output)
-        .with_context(|| format!("failed to create output directory for {}", params.output.display()))?;
-    img.save(&params.output)
-        .with_context(|| format!("failed to write {}", params.output.display()))?;
-    Ok(())
+    let defs = FontDefinitions::default();
+    for name in ["Ubuntu-Light", "Hack"] {
+        if let Some(fd) = defs.font_data.get(name) {
+            return Some(fd.font.as_ref().as_ref().to_vec());
+        }
+    }
+    defs.font_data
+        .values()
+        .next()
+        .map(|fd| fd.font.as_ref().as_ref().to_vec())
 }
 
 #[cfg(test)]
