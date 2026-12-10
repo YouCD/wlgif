@@ -53,12 +53,14 @@ const PALETTE: [[u8; 4]; 9] = [
 type PreviewFrames = (Vec<(u32, u32, Vec<u8>)>, Vec<f32>);
 
 pub fn run(output_default: Option<&Path>, shot: bool) -> eframe::Result<()> {
-    // `-s`: capture a clean snapshot of the first output *before* the window
+    // `-s`: capture a clean snapshot of every output *before* the window
     // exists. Wayland gives clients no way to hide or minimize themselves,
     // so instead of hiding the GUI we keep it out of the image entirely: the
-    // selection overlay shows this snapshot and the screenshot is cropped
-    // from it — no live re-capture, so the window can never appear in it.
-    let preset = if shot { preset_snapshot() } else { None };
+    // selection overlay shows a snapshot and the screenshot is cropped from
+    // it — no live re-capture, so the window can never appear in it.
+    // The pointer probe (pure Wayland layer-shell trick) hints which output
+    // the mouse is on, so the overlay opens on the screen being used.
+    let (preset_shots, preset_hint) = if shot { preset_snapshots() } else { (Vec::new(), None) };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("wlgif")
@@ -71,60 +73,73 @@ pub fn run(output_default: Option<&Path>, shot: bool) -> eframe::Result<()> {
         "wlgif",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(WlgifApp::new(cc, output_default, shot, preset.clone())))
+            Ok(Box::new(WlgifApp::new(
+                cc,
+                output_default,
+                shot,
+                preset_shots.clone(),
+                preset_hint,
+            )))
         }),
     )
 }
 
-/// Capture the first output before any window exists — a clean background
-/// for `-s`. `None` when no screencopy compositor is reachable (the normal
-/// flow then applies, grim fallback included).
-fn preset_snapshot() -> Option<(RgbaShot, screenshot::OutputInfo)> {
+/// Capture every output before any window exists — a clean background for
+/// `-s` (the GUI cannot be in its own pre-window snapshots), plus a pointer
+/// probe hint: which output the mouse sits on, via transparent layer-shell
+/// probe surfaces (pure Wayland; no compositor-specific IPC). The hint is
+/// `None` without layer-shell or when nothing enters in time.
+fn preset_snapshots()
+-> (Vec<Option<(RgbaShot, screenshot::OutputInfo)>>, Option<usize>) {
     let mut caps = match screenshot::Capture::new() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[wlgif] preset: screencopy unavailable ({e})");
-            return None;
+            return (Vec::new(), None);
         }
     };
-    let (output, info) = match caps.outputs().first().cloned() {
-        Some(p) => p,
-        None => {
-            eprintln!("[wlgif] preset: compositor reports no outputs");
-            return None;
-        }
-    };
-    let cap = match caps.capture_output(&output, false) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("[wlgif] preset: capture failed: {e}");
-            return None;
-        }
-    };
-    let rgba = match screenshot::to_rgba8(&cap) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("[wlgif] preset: pixel conversion failed: {e}");
-            return None;
-        }
-    };
-    eprintln!(
-        "[wlgif] preset: {} {}x{} (logical {}x{})",
-        info.name.as_deref().unwrap_or("?"),
-        cap.width,
-        cap.height,
-        info.width,
-        info.height
-    );
-    Some((
-        RgbaShot {
-            width: cap.width as usize,
-            height: cap.height as usize,
-            rgba,
-            info: shot_info_from(&cap, &info),
-        },
-        info,
-    ))
+    let hint = caps.pointer_output_index();
+    eprintln!("[wlgif] preset: pointer hint {hint:?}");
+    let mut shots: Vec<Option<(RgbaShot, screenshot::OutputInfo)>> =
+        vec![None; caps.outputs().len()];
+    let pairs = caps.outputs().to_vec();
+    for (i, (output, info)) in pairs.into_iter().enumerate() {
+        let cap = match caps.capture_output(&output, false) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!(
+                    "[wlgif] preset: capture of {} failed: {e}",
+                    info.name.as_deref().unwrap_or("?")
+                );
+                continue;
+            }
+        };
+        let rgba = match screenshot::to_rgba8(&cap) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[wlgif] preset: pixel conversion failed: {e}");
+                continue;
+            }
+        };
+        eprintln!(
+            "[wlgif] preset: {} {}x{} (logical {}x{})",
+            info.name.as_deref().unwrap_or("?"),
+            cap.width,
+            cap.height,
+            info.width,
+            info.height
+        );
+        shots[i] = Some((
+            RgbaShot {
+                width: cap.width as usize,
+                height: cap.height as usize,
+                rgba,
+                info: shot_info_from(&cap, &info),
+            },
+            info,
+        ));
+    }
+    (shots, hint)
 }
 
 /// Output format for a capture job.
@@ -233,10 +248,11 @@ struct WlgifApp {
     /// Frames waited for winit to report the window's monitor before the
     /// auto-selection gives up and proceeds anyway.
     auto_select_wait: u32,
-    /// `-s` clean snapshot taken before the window existed (output 0), plus
-    /// its output info, and whether the current selection is using it.
-    preset_shot: Option<RgbaShot>,
-    preset_output: Option<screenshot::OutputInfo>,
+    /// `-s` clean snapshots of every output taken before the window existed
+    /// (aligned with the compositor's output order; `None` where a capture
+    /// failed), plus the pointer-probe hint (which output the mouse was on).
+    preset_shots: Vec<Option<(RgbaShot, screenshot::OutputInfo)>>,
+    preset_hint: Option<usize>,
     /// Selection rect in snapshot pixels, recorded at drag end with the
     /// same contain-fit transform the overlay used to display the snapshot.
     snapshot_crop: Option<[usize; 4]>,
@@ -285,7 +301,8 @@ impl WlgifApp {
         cc: &eframe::CreationContext<'_>,
         output_default: Option<PathBuf>,
         shot: bool,
-        preset: Option<(RgbaShot, screenshot::OutputInfo)>,
+        preset_shots: Vec<Option<(RgbaShot, screenshot::OutputInfo)>>,
+        preset_hint: Option<usize>,
     ) -> Self {
         setup_fonts(cc);
 
@@ -343,8 +360,8 @@ impl WlgifApp {
             drag_cur: None,
             auto_select: shot,
             auto_select_wait: 0,
-            preset_shot: preset.as_ref().map(|(s, _)| s.clone()),
-            preset_output: preset.map(|(_, i)| i),
+            preset_shots,
+            preset_hint,
             snapshot_crop: None,
             annotating: false,
             base_shot: None,
@@ -503,25 +520,37 @@ impl WlgifApp {
         match open_capture(frame) {
             Ok((caps, index, shot)) => {
                 self.capture = Some(caps);
-                // `-s` flow: show the pre-window snapshot (clean — the GUI
-                // cannot be in it) on output 0. The live session still
-                // powers Tab switching to other outputs.
-                if use_preset && let (Some(p), Some(oi)) = (self.preset_shot.clone(), self.preset_output.clone())
+                // `-s` flow: show a pre-window snapshot (clean — the GUI
+                // cannot be in it). Prefer the output the pointer probe found
+                // (the screen the mouse is on); otherwise the output the
+                // compositor placed the window on; otherwise output 0.
+                let pick = self
+                    .preset_hint
+                    .filter(|h| {
+                        self.preset_shots
+                            .get(*h)
+                            .map(|s| s.is_some())
+                            .unwrap_or(false)
+                    })
+                    .or_else(|| (index < self.preset_shots.len()).then_some(index));
+                if use_preset
+                    && let Some(pick) = pick
+                    && let Some((p, oi)) = self.preset_shots.get(pick).and_then(|s| s.clone())
                 {
                     eprintln!(
-                        "[wlgif] selection: preset branch, snapshot {}x{}",
+                        "[wlgif] selection: preset branch, output {pick} snapshot {}x{}",
                         p.width, p.height
                     );
-                    self.output_index = 0;
+                    self.output_index = pick;
                     self.screenshot_rgba = Some((p.width, p.height, p.rgba));
                     self.shot_info = p.info;
-                    // The overlay must sit on the preset's output so drag
+                    // The overlay must sit on the snapshot's output so drag
                     // coordinates match the displayed image.
                     move_window_to_output(frame, &oi, ctx);
                 } else {
                     eprintln!(
                         "[wlgif] selection: live branch (use_preset={use_preset}, preset={})",
-                        self.preset_shot.is_some()
+                        !self.preset_shots.is_empty()
                     );
                     self.output_index = index;
                     self.screenshot_rgba = Some((shot.width, shot.height, shot.rgba));
