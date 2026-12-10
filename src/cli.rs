@@ -29,9 +29,9 @@ pub struct Args {
     #[arg(short, long, value_name = "NAME")]
     pub backend: Option<String>,
 
-    /// Output GIF file path
-    #[arg(short, long, default_value = "output.gif")]
-    pub output: PathBuf,
+    /// Output file path (default: ~/Pictures/output_<timestamp>.gif)
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
 
     /// Recording duration in seconds (0 = manual stop with Ctrl+C)
     #[arg(short, long, default_value = "5", value_name = "SECS", value_parser = non_negative_secs)]

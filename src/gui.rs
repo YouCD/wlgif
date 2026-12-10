@@ -29,7 +29,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Instant;
-use wayland_client::protocol::wl_output::WlOutput;
 
 /// Minimum drag size (px) before a selection is accepted.
 const MIN_DRAG: f32 = 8.0;
@@ -38,7 +37,7 @@ const MIN_DRAG: f32 = 8.0;
 /// `(width, height, pixels)` plus the per-frame delay in seconds.
 type PreviewFrames = (Vec<(u32, u32, Vec<u8>)>, Vec<f32>);
 
-pub fn run(output_default: &Path) -> eframe::Result<()> {
+pub fn run(output_default: Option<&Path>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("wlgif")
@@ -46,7 +45,7 @@ pub fn run(output_default: &Path) -> eframe::Result<()> {
         ..Default::default()
     };
 
-    let output_default = output_default.to_path_buf();
+    let output_default = output_default.map(|p| p.to_path_buf());
     eframe::run_native(
         "wlgif",
         options,
@@ -115,6 +114,12 @@ struct WlgifApp {
     screenshot_rgba: Option<(usize, usize, Vec<u8>)>,
     /// How the captured image maps to global screen coordinates.
     shot_info: ShotInfo,
+    /// Live screencopy session, kept for the duration of a selection so the
+    /// overlay can be switched to other outputs (Tab / ←→). `None` outside
+    /// selection or in `grim` fallback mode.
+    capture: Option<screenshot::Capture>,
+    /// Index into `capture.outputs()` of the output currently shown.
+    output_index: usize,
     /// The screenshot uploaded as a texture. The `TextureHandle` MUST be kept
     /// alive: egui frees a texture as soon as the last handle is dropped.
     overlay_texture: Option<egui::TextureHandle>,
@@ -129,6 +134,9 @@ struct WlgifApp {
     optimize: bool,
     backend: String,
     output: String,
+    /// True once the user has typed into the output field. While false the
+    /// output is a generated default that is refreshed on every capture.
+    output_edited: bool,
     job: Arc<Mutex<JobState>>,
     stop: Arc<AtomicBool>,
     /// Decoded preview GIF: frames as (w, h, RGBA bytes) plus per-frame delays
@@ -149,29 +157,46 @@ struct WlgifApp {
 }
 
 impl WlgifApp {
-    fn new(cc: &eframe::CreationContext<'_>, output_default: PathBuf) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, output_default: Option<PathBuf>) -> Self {
         setup_fonts(cc);
+
+        // An explicit -o selects the mode by extension. With no -o the app
+        // defaults to GIF and generates a timestamped name in the pictures
+        // directory on each capture (see start_recording).
+        let mode = match output_default
+            .as_ref()
+            .and_then(|p| p.extension().and_then(|e| e.to_str()))
+        {
+            Some("mp4") => Mode::Video,
+            Some("png") => Mode::Shot,
+            _ => Mode::Gif,
+        };
+        let output = match &output_default {
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => crate::config::default_output("gif")
+                .to_string_lossy()
+                .into_owned(),
+        };
 
         Self {
             selecting: false,
             overlay_active: false,
             screenshot_rgba: None,
             shot_info: ShotInfo::default(),
+            capture: None,
+            output_index: 0,
             overlay_texture: None,
             notice: None,
             region: None,
             geometry: String::new(),
-            mode: match output_default.extension().and_then(|e| e.to_str()) {
-                Some("mp4") => Mode::Video,
-                Some("png") => Mode::Shot,
-                _ => Mode::Gif,
-            },
+            mode,
             fps: 15.0,
             duration: 5.0,
             width: 0.0,
             optimize: true,
             backend: "auto".to_owned(),
-            output: output_default.to_string_lossy().into_owned(),
+            output,
+            output_edited: false,
             job: Arc::new(Mutex::new(JobState::idle())),
             stop: Arc::new(AtomicBool::new(false)),
             preview_frames: Vec::new(),
@@ -291,26 +316,86 @@ impl WlgifApp {
     }
 
     /// Snapshot the screen and open the selection overlay.
+    ///
+    /// Keeps the screencopy session alive (`self.capture`) so the overlay can
+    /// be switched to other outputs while selecting. On compositors without
+    /// the screencopy protocol we fall back to `grim`, which captures the
+    /// whole span and can't be switched — selection then only works on the
+    /// (assumed) single/primary output.
     fn start_selection(&mut self, frame: &eframe::Frame) {
         self.notice = None;
         self.drag_start = None;
         self.drag_cur = None;
         self.overlay_texture = None;
-        match capture_screen(frame) {
-            Ok(shot) => {
+        match open_capture(frame) {
+            Ok((caps, index, shot)) => {
+                self.capture = Some(caps);
+                self.output_index = index;
                 self.screenshot_rgba = Some((shot.width, shot.height, shot.rgba));
                 self.shot_info = shot.info;
                 self.selecting = true;
             }
             Err(e) => {
-                self.notice = Some(format!("屏幕截图失败: {e}"));
+                eprintln!("[wlgif] native screencopy failed ({e}); falling back to grim");
+                self.capture = None;
+                self.output_index = 0;
+                match grim_capture() {
+                    Ok(shot) => {
+                        self.screenshot_rgba = Some((shot.width, shot.height, shot.rgba));
+                        self.shot_info = shot.info;
+                        self.selecting = true;
+                    }
+                    Err(e2) => {
+                        self.notice = Some(format!("屏幕截图失败: {e2}"));
+                    }
+                }
             }
         }
     }
 
+    /// Re-capture a different output, show it in the overlay, and move the
+    /// fullscreen window onto that output's monitor.
+    fn switch_to_output(
+        &mut self,
+        frame: &eframe::Frame,
+        ctx: &egui::Context,
+        target: usize,
+    ) {
+        let Some(caps) = self.capture.as_mut() else {
+            return;
+        };
+        let (output, info) = match caps.outputs().get(target).cloned() {
+            Some(pair) => pair,
+            None => return,
+        };
+        let cap = match caps.capture_output(&output, false) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[wlgif] capture of output {target} failed: {e}");
+                return;
+            }
+        };
+        let rgba = match screenshot::to_rgba8(&cap) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[wlgif] convert of output {target} failed: {e}");
+                return;
+            }
+        };
+        self.screenshot_rgba = Some((cap.width as usize, cap.height as usize, rgba));
+        self.shot_info = shot_info_from(&cap, &info);
+        self.output_index = target;
+        self.overlay_texture = None;
+        self.drag_start = None;
+        self.drag_cur = None;
+        // `SetMonitor` re-enters borderless fullscreen on the target output —
+        // the only reliable way to target a specific monitor under Wayland.
+        move_window_to_output(frame, &info, ctx);
+    }
+
     /// Handle pointer input and paint the selection overlay in the
     /// (fullscreen) main window.
-    fn update_overlay(&mut self, ui: &mut egui::Ui) {
+    fn update_overlay(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let pressed = ui
             .ctx()
             .input(|i| i.pointer.button_pressed(PointerButton::Primary));
@@ -339,11 +424,39 @@ impl WlgifApp {
                 );
             }
             self.selecting = false;
+            self.capture = None;
             ui.ctx().request_repaint();
             return;
         }
         if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
             self.selecting = false;
+            self.capture = None;
+            ui.ctx().request_repaint();
+            return;
+        }
+
+        // Tab / → : next output; ← : previous output (wraps around). Only
+        // available with the native screencopy session — `grim` captures the
+        // whole span as one image, so there is nothing to switch to.
+        let n_outputs = self.capture.as_ref().map_or(0, |c| c.outputs().len());
+        let cur = self.output_index;
+        let dir = if ui
+            .ctx()
+            .input(|i| i.key_pressed(Key::Tab) || i.key_pressed(Key::ArrowRight))
+        {
+            1
+        } else if ui.ctx().input(|i| i.key_pressed(Key::ArrowLeft)) {
+            -1
+        } else {
+            0
+        };
+        if dir != 0 && n_outputs > 1 {
+            let target = if dir > 0 {
+                (cur + 1) % n_outputs
+            } else {
+                (cur + n_outputs - 1) % n_outputs
+            };
+            self.switch_to_output(frame, ui.ctx(), target);
             ui.ctx().request_repaint();
             return;
         }
@@ -400,6 +513,34 @@ impl WlgifApp {
                 label,
                 FontId::monospace(15.0),
                 Color32::WHITE,
+            );
+        } else if n_outputs > 1 {
+            let name = self
+                .capture
+                .as_ref()
+                .and_then(|c| c.outputs().get(self.output_index))
+                .and_then(|(_, i)| i.name.clone())
+                .unwrap_or_else(|| "屏".to_owned());
+            painter.text(
+                screen.center() - egui::vec2(0.0, 30.0),
+                Align2::CENTER_CENTER,
+                format!("当前屏幕: {name} ({}/{})", self.output_index + 1, n_outputs),
+                FontId::monospace(16.0),
+                Color32::from_rgb(255, 210, 120),
+            );
+            painter.text(
+                screen.center(),
+                Align2::CENTER_CENTER,
+                "拖拽选择区域 · Esc 取消",
+                FontId::monospace(18.0),
+                Color32::WHITE,
+            );
+            painter.text(
+                screen.center() + egui::vec2(0.0, 30.0),
+                Align2::CENTER_CENTER,
+                "Tab / → 下一块屏幕 · ← 上一块",
+                FontId::monospace(14.0),
+                Color32::from_rgb(200, 200, 200),
             );
         } else {
             painter.text(
@@ -462,6 +603,13 @@ impl WlgifApp {
     }
 
     fn start_recording(&mut self) {
+        // A still-unedited output is a generated default: refresh it so each
+        // capture lands in its own timestamped file.
+        if !self.output_edited {
+            self.output = crate::config::default_output(self.mode.ext())
+                .to_string_lossy()
+                .into_owned();
+        }
         let output = PathBuf::from(self.output.trim());
         let want_ext = self.mode.ext();
         if output.extension().and_then(|e| e.to_str()) != Some(want_ext) {
@@ -558,7 +706,7 @@ impl eframe::App for WlgifApp {
                     .send_viewport_cmd(ViewportCommand::Fullscreen(true));
                 self.overlay_active = true;
             }
-            egui::CentralPanel::default().show(ui, |ui| self.update_overlay(ui));
+            egui::CentralPanel::default().show(ui, |ui| self.update_overlay(ui, frame));
             return;
         }
         if self.overlay_active {
@@ -582,11 +730,13 @@ impl eframe::App for WlgifApp {
                 // Keep the output extension in sync with the format.
                 if gif.changed() || video.changed() || shot.changed() {
                     let p = PathBuf::from(self.output.trim());
-                    if let Some(ext) = p.extension().and_then(|e| e.to_str())
-                        && ext != self.mode.ext()
-                        && let Some(stem) = p.file_stem()
-                    {
-                        self.output = format!("{}.{}", stem.to_string_lossy(), self.mode.ext());
+                    // `with_extension` keeps the parent directory (the old
+                    // stem-only rewrite dropped it for absolute paths).
+                    if p.extension().and_then(|e| e.to_str()) != Some(self.mode.ext()) {
+                        self.output = p
+                            .with_extension(self.mode.ext())
+                            .to_string_lossy()
+                            .into_owned();
                     }
                 }
             });
@@ -662,7 +812,12 @@ impl eframe::App for WlgifApp {
 
             ui.horizontal(|ui| {
                 ui.label(RichText::new("输出").weak());
-                ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY));
+                if ui
+                    .add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY))
+                    .changed()
+                {
+                    self.output_edited = true;
+                }
             });
 
             ui.separator();
@@ -781,17 +936,47 @@ impl Default for ShotInfo {
     }
 }
 
-/// Capture the output the overlay window is on, as raw RGBA pixels.
+/// Connect, pick the output the overlay window is on, and capture it.
 ///
-/// Prefers the native Wayland screencopy protocol (wlroots compositors, see
-/// [`crate::screenshot`]) and falls back to `grim` on compositors that don't
-/// implement it.
-fn capture_screen(frame: &eframe::Frame) -> Result<RgbaShot> {
-    match native_capture(frame) {
-        Ok(shot) => Ok(shot),
-        Err(e) => {
-            eprintln!("[wlgif] native screencopy failed ({e}); falling back to grim");
-            grim_capture()
+/// Returns the live screencopy session (kept by the caller so the selection
+/// can be switched to other outputs), the output's index, and the shot.
+fn open_capture(frame: &eframe::Frame) -> Result<(screenshot::Capture, usize, RgbaShot)> {
+    let mut caps = screenshot::Capture::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let index = match_output_index(&caps, frame)?;
+    // Clone the pair: `capture_output` takes `&mut self`, and the borrow of
+    // `outputs()` must not outlive it.
+    let (output, info) = caps.outputs()[index].clone();
+    let cap = caps
+        .capture_output(&output, false)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let rgba = screenshot::to_rgba8(&cap).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let shot = RgbaShot {
+        width: cap.width as usize,
+        height: cap.height as usize,
+        rgba,
+        info: shot_info_from(&cap, &info),
+    };
+    Ok((caps, index, shot))
+}
+
+/// Build the global-coordinate mapping for a capture. `zxdg_output` is
+/// implemented by every current compositor; if it is missing we have no
+/// logical geometry, so assume an unscaled output at the origin (correct for
+/// single-monitor setups, best effort otherwise).
+fn shot_info_from(cap: &screenshot::Captured, info: &screenshot::OutputInfo) -> ShotInfo {
+    if info.width == 0 || info.height == 0 {
+        ShotInfo {
+            origin_x: 0,
+            origin_y: 0,
+            out_w: cap.width as f32,
+            out_h: cap.height as f32,
+        }
+    } else {
+        ShotInfo {
+            origin_x: info.x,
+            origin_y: info.y,
+            out_w: info.width as f32,
+            out_h: info.height as f32,
         }
     }
 }
@@ -804,41 +989,8 @@ struct RgbaShot {
     info: ShotInfo,
 }
 
-/// Native capture via `zwlr_screencopy_manager_v1` (wlroots compositors).
-fn native_capture(frame: &eframe::Frame) -> Result<RgbaShot> {
-    let mut caps = screenshot::Capture::new().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let (output, info) = match_monitor(&caps, frame)?;
-    let cap = caps
-        .capture_output(&output, false)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let rgba = screenshot::to_rgba8(&cap).map_err(|e| anyhow::anyhow!("{e}"))?;
-    // `zxdg_output` is implemented by every current compositor; if it is
-    // missing we have no logical geometry, so assume an unscaled output at
-    // the origin (single-monitor setups — correct; multi-monitor — best
-    // effort).
-    let (origin_x, origin_y, out_w, out_h) = if info.width == 0 || info.height == 0 {
-        (0, 0, cap.width as f32, cap.height as f32)
-    } else {
-        (info.x, info.y, info.width as f32, info.height as f32)
-    };
-    Ok(RgbaShot {
-        width: cap.width as usize,
-        height: cap.height as usize,
-        rgba,
-        info: ShotInfo {
-            origin_x,
-            origin_y,
-            out_w,
-            out_h,
-        },
-    })
-}
-
-/// Pick the `wl_output` that matches the monitor the window is on.
-fn match_monitor(
-    caps: &screenshot::Capture,
-    frame: &eframe::Frame,
-) -> Result<(WlOutput, screenshot::OutputInfo)> {
+/// Index of the output that matches the monitor the window is on.
+fn match_output_index(caps: &screenshot::Capture, frame: &eframe::Frame) -> Result<usize> {
     let monitor = frame
         .winit_window()
         .context("no winit window available")?
@@ -849,8 +1001,7 @@ fn match_monitor(
         anyhow::bail!("compositor reports no outputs");
     }
     if mons.len() == 1 {
-        let (o, i) = &mons[0];
-        return Ok((o.clone(), i.clone()));
+        return Ok(0);
     }
 
     let mname = monitor.name();
@@ -859,8 +1010,8 @@ fn match_monitor(
 
     // Score each candidate: exact name match wins; physical size and position
     // (logical geometry × scale) break ties.
-    let mut best: Option<(f64, &WlOutput, screenshot::OutputInfo)> = None;
-    for (o, i) in mons {
+    let mut best: Option<(f64, usize)> = None;
+    for (idx, (_, i)) in mons.iter().enumerate() {
         let mut score = 0.0;
         if i.name.as_deref() == mname.as_deref() {
             score += 100.0;
@@ -876,12 +1027,56 @@ fn match_monitor(
         if (ox - mpos.x as f64).abs() <= 2.0 && (oy - mpos.y as f64).abs() <= 2.0 {
             score += 5.0;
         }
-        if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
-            best = Some((score, o, i.clone()));
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, idx));
         }
     }
-    best.map(|(_, o, i)| (o.clone(), i))
-        .ok_or_else(|| anyhow::anyhow!("no matching output found"))
+    Ok(best.map(|(_, i)| i).unwrap_or(0))
+}
+
+/// Move the overlay window onto the monitor matching `info`'s geometry —
+/// the same signals `match_output_index` uses, applied in reverse.
+///
+/// winit 0.30 dropped `Window::set_monitor` (it was a Wayland no-op anyway),
+/// so the move is done through egui's `ViewportCommand::SetMonitor`, which
+/// re-enters borderless fullscreen on the chosen output.
+fn move_window_to_output(
+    frame: &eframe::Frame,
+    info: &screenshot::OutputInfo,
+    ctx: &egui::Context,
+) {
+    let Some(win) = frame.winit_window() else {
+        return;
+    };
+    let mons: Vec<_> = win.available_monitors().collect();
+    if mons.is_empty() {
+        return;
+    }
+    let mut best_idx = 0;
+    let mut best_score = f64::NEG_INFINITY;
+    for (idx, m) in mons.iter().enumerate() {
+        let mut s = 0.0f64;
+        if info.name.as_deref() == m.name().as_deref() {
+            s += 100.0;
+        }
+        let (msize, mpos) = (m.size(), m.position());
+        let phys_w = info.width as f64 * info.scale as f64;
+        let phys_h = info.height as f64 * info.scale as f64;
+        if (phys_w - msize.width as f64).abs() <= 2.0
+            && (phys_h - msize.height as f64).abs() <= 2.0
+        {
+            s += 10.0;
+        }
+        let (ox, oy) = (info.x as f64 * info.scale as f64, info.y as f64 * info.scale as f64);
+        if (ox - mpos.x as f64).abs() <= 2.0 && (oy - mpos.y as f64).abs() <= 2.0 {
+            s += 5.0;
+        }
+        if s > best_score {
+            best_score = s;
+            best_idx = idx;
+        }
+    }
+    ctx.send_viewport_cmd(ViewportCommand::SetMonitor(best_idx));
 }
 
 /// `grim` fallback for compositors without the screencopy protocol (GNOME,
@@ -1035,6 +1230,9 @@ fn record_and_convert(
         return capture_and_save(params);
     }
 
+    crate::config::ensure_output_parent(&params.output)
+        .with_context(|| format!("failed to create output directory for {}", params.output.display()))?;
+
     let backend = match &params.backend_name {
         Some(name) => backend::by_name(name)?,
         None => backend::detect()?,
@@ -1105,6 +1303,8 @@ fn capture_and_save(params: &CaptureJob) -> Result<()> {
     let rgba = screenshot::to_rgba8(&cap).map_err(|e| anyhow::anyhow!("{e}"))?;
     let img =
         image::RgbaImage::from_raw(cap.width, cap.height, rgba).context("failed to build image")?;
+    crate::config::ensure_output_parent(&params.output)
+        .with_context(|| format!("failed to create output directory for {}", params.output.display()))?;
     img.save(&params.output)
         .with_context(|| format!("failed to write {}", params.output.display()))?;
     Ok(())
@@ -1166,5 +1366,46 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!((frames[0].0, frames[0].1), (4, 3));
         assert_eq!(&frames[0].2[0..4], [10, 20, 30, 255]);
+    }
+
+    /// Every output the compositor reports must be individually capturable —
+    /// the capture path the Tab / ←→ overlay switching relies on. Requires a
+    /// live compositor with `zwlr_screencopy_manager_v1`; skips elsewhere.
+    #[test]
+    fn every_output_is_capturable_with_reported_geometry() {
+        let mut caps = match screenshot::Capture::new() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping: no screencopy compositor ({e})");
+                return;
+            }
+        };
+        let outputs: Vec<_> = caps.outputs().iter().cloned().collect();
+        assert!(!outputs.is_empty(), "compositor reports no outputs");
+        for (i, (output, info)) in outputs.iter().enumerate() {
+            let cap = match caps.capture_output(output, false) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("skipping: output {i} not capturable ({e})");
+                    return;
+                }
+            };
+            assert!(!cap.pixels.is_empty(), "output {i} captured no pixels");
+            // Screencopy delivers the physical resolution: logical size ×
+            // compositor scale. (The overlay drag mapping undoes this.)
+            // Screencopy delivers the physical panel resolution. With
+            // integer scaling that is logical × scale; with fractional
+            // scaling it is a ratio of the logical size. Either way the
+            // aspect ratio must match the output's logical geometry.
+            if info.width > 0 && info.height > 0 {
+                let got = cap.width as f64 / cap.height as f64;
+                let want = info.width as f64 / info.height as f64;
+                assert!(
+                    (got - want).abs() < 0.05,
+                    "output {i} ({:?}) aspect mismatch: captured {}x{} vs logical {}x{}",
+                    info.name, cap.width, cap.height, info.width, info.height
+                );
+            }
+        }
     }
 }

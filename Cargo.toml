@@ -43,8 +43,11 @@ egui = { version = "0.36.2", optional = true }
 gstreamer = "0.24.4"
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "gif"] }
 libc = "0.2.178"
+serde = { version = "1", features = ["derive"] }
 tempfile = "3.24.0"
 thiserror = "2.0.17"
+time = { version = "0.3", default-features = false, features = ["std", "local-offset", "formatting"] }
+toml = "0.8"
 tokio = { version = "1.49.0", features = ["full"] }
 # Native screencopy (wlroots compositors) — used by the CLI's native
 # recording backend and the GUI's screen snapshot; `grim` remains the GUI

@@ -1,5 +1,6 @@
 mod backend;
 mod cli;
+mod config;
 mod converter;
 mod error;
 #[cfg(feature = "gui")]
@@ -13,13 +14,14 @@ use cli::Args;
 use error::Error;
 use region::Region;
 use std::fs;
+use std::path::Path;
 use tempfile::TempDir;
 
 use crate::backend::RecordConfig;
 
-fn validate_output(args: &Args) -> Result<()> {
+fn validate_output(output: &Path) -> Result<()> {
     // TODO: Improve extension check via file type
-    match args.output.extension().and_then(|e| e.to_str()) {
+    match output.extension().and_then(|e| e.to_str()) {
         Some("gif") => Ok(()),
         Some(ext) => bail!("output must be a .gif file, got .{}", ext),
         None => bail!("output must be a .gif file"),
@@ -43,11 +45,22 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "gui")]
     if args.gui {
-        gui::run(&args.output).map_err(|e| anyhow::anyhow!("failed to run GUI: {e:?}"))?;
+        gui::run(args.output.as_deref())
+            .map_err(|e| anyhow::anyhow!("failed to run GUI: {e:?}"))?;
         return Ok(());
     }
 
-    validate_output(&args)?;
+    // CLI is GIF-only. An explicit -o must be .gif; with no -o, default to a
+    // timestamped file in the pictures directory.
+    let out_path = args
+        .output
+        .clone()
+        .unwrap_or_else(|| config::default_output("gif"));
+
+    config::ensure_output_parent(&out_path)
+        .with_context(|| format!("failed to create output directory for {}", out_path.display()))?;
+
+    validate_output(&out_path)?;
 
     // Validate the geometry string up front so a typo (e.g. `-gui`, which
     // clap reads as `-g ui`) fails with a clear message instead of a
@@ -99,7 +112,7 @@ fn main() -> Result<()> {
 
     converter::to_gif(
         &video,
-        &args.output,
+        &out_path,
         args.fps,
         args.width,
         !args.fast,
@@ -108,18 +121,18 @@ fn main() -> Result<()> {
     )?;
 
     if args.keep_video {
-        let kept = args.output.with_extension("mp4");
+        let kept = out_path.with_extension("mp4");
         converter::to_h264_video(&video, &kept, args.quiet)?;
         if !args.quiet {
             output::info(&format!("Video: {}", kept.display()));
         }
     }
 
-    let size = fs::metadata(&args.output).map(|m| m.len()).unwrap_or(0);
+    let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
 
     if !args.quiet {
         output::divider();
-        output::summary(&args.output, size);
+        output::summary(&out_path, size);
     }
 
     Ok(())

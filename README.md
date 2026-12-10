@@ -10,14 +10,17 @@ Screen-to-GIF on Wayland has historically been painful. `wlgif` solves this with
 
 ### Backends
 
-`wlgif` supports two recording backends:
+`wlgif` supports three recording backends:
 
-| Backend | Compositors | How it works |
-|---------|-------------|--------------|
-| **portal** | Any (GNOME, KDE, etc...) | XDG Desktop Portal + PipeWire + GStreamer |
-| **wlr** | wlroots-based (Sway, Hyprland, etc...) | slurp + wf-recorder + ffmpeg |
+| Backend | Compositors | How it works | Needs |
+|---------|-------------|--------------|-------|
+| **native** (`--backend wlroots`) | wlroots-based (Sway, Hyprland, niri, dwl, ...) | in-process `zwlr_screencopy` frames piped to ffmpeg | ffmpeg |
+| **wf-recorder** (`--backend wf-recorder`) | wlroots-based | slurp + wf-recorder + ffmpeg | slurp, wf-recorder, ffmpeg |
+| **portal** (`--backend xdg-desktop-portal`) | Any (GNOME, KDE, ...) | XDG Desktop Portal + PipeWire + GStreamer | portal, pipewire, gstreamer |
 
-The backend is auto-detected, preferring `portal` for broader compatibility. Use `--backend` to override.
+The backend is auto-detected, preferring the native screencopy backend on
+wlroots compositors (no external capture tools required) and falling back to
+`wf-recorder`, then `portal`. Use `--backend` to override.
 
 ## Unix Philosophy
 
@@ -68,9 +71,52 @@ An optional graphical frontend is available behind the `gui` feature:
 cargo install --path . --features gui
 ```
 
-Run it with `wlgif --gui`. It provides a drag-to-select region overlay, sliders for fps/duration/scale, backend selection, a recording progress bar, and an animated preview of the resulting GIF. It reuses the same backend/converter modules as the CLI. CJK system fonts are picked up automatically so Chinese text renders.
+Run it with `wlgif --gui`. It provides a drag-to-select region overlay,
+sliders for fps/duration/scale, backend selection, a recording progress bar,
+and an animated preview of the resulting GIF. It reuses the same
+backend/converter modules as the CLI. CJK system fonts are picked up
+automatically so Chinese text renders.
+
+- **Modes by extension**: `wlgif --gui -o capture.mp4` records a video
+  (re-encoded to h264), `wlgif --gui -o shot.png` takes a single screenshot,
+  anything else (or no `-o`) records a GIF.
+- **Multi-monitor selection**: the overlay is a fullscreen window on one
+  monitor at a time. While selecting, press `Tab` / `→` to move it to the
+  next monitor and `←` to the previous one (the current output's name and
+  index are shown); the selection lands in global screen coordinates, so a
+  region picked on the second monitor records correctly.
+- **Native selection, no slurp**: the overlay screenshots the screen via the
+  screencopy protocol itself (falling back to `grim` on compositors without
+  the protocol), so it never shells out to `slurp`.
 
 ### Dependencies
+
+`ffmpeg` is required by every backend (GIF encoding, and as the video sink
+for the native and wf-recorder backends).
+
+#### Native Screencopy Backend
+
+For wlroots-based compositors (Sway, Hyprland, Niri, dwl, ...). No external
+capture tools — region capture happens in-process via the
+`zwlr_screencopy_manager_v1` protocol.
+
+| Dependency | Purpose |
+|------------|---------|
+| ffmpeg | Video sink + GIF encoding |
+
+Note: *interactive* CLI region selection still shells out to `slurp`; pass
+`-g WxH+X+Y` to skip it. The GUI has its own selection overlay and never
+needs `slurp`.
+
+#### wf-recorder Backend
+
+For wlroots-based compositors (Sway, Hyprland, Niri, dwl, etc.)
+
+| Dependency | Purpose |
+|------------|---------|
+| slurp | Region selection |
+| wf-recorder | Screen capture |
+| ffmpeg | GIF encoding |
 
 #### XDG Desktop Portal Backend
 
@@ -109,15 +155,29 @@ Additional Fedora packages (RPMFusion):
 dnf install gstreamer1-plugins-bad-freeworld gstreamer1-plugins-ugly
 ```
 
-#### wlroots Backend
+### Configuration
 
-For wlroots-based compositors (Sway, Hyprland, Niri, dwl, etc.)
+`wlgif` reads an optional TOML config from
+`$XDG_CONFIG_HOME/wlgif/config.toml` (default `~/.config/wlgif/config.toml`).
+A missing file is fine; a malformed one prints a warning and falls back to
+the defaults instead of aborting.
 
-| Dependency | Purpose |
-|------------|---------|
-| slurp | Region selection |
-| wf-recorder | Screen capture |
-| ffmpeg | GIF encoding |
+```toml
+# ~/.config/wlgif/config.toml
+
+# Directory captures are written to when -o is not given.
+#   "~/Videos/demos" → expanded against $HOME
+#   "captures"       → resolved against $HOME
+#   "/abs/path"      → used as-is
+output_dir = "~/Pictures"
+```
+
+The output directory is resolved as: `output_dir` in the config, else
+`$XDG_PICTURES_DIR`, else `~/Pictures`. Each capture writes a fresh
+`output_<YYYYmmdd_HHMMSS>.<ext>` there — the timestamp is generated per
+capture, so consecutive recordings never overwrite each other — and missing
+parent directories are created on demand. An explicit `-o` always wins over
+the generated default.
 
 ### Usage
 
@@ -126,7 +186,7 @@ Usage: wlgif [OPTIONS]
 
 Options:
   -b, --backend <NAME>      Recording backend (auto-detected if not specified)
-  -o, --output <OUTPUT>     Output GIF file path [default: output.gif]
+  -o, --output <OUTPUT>     Output file path (default: ~/Pictures/output_<timestamp>.gif)
   -d, --duration <SECS>     Recording duration in seconds (0 = manual stop with Ctrl+C) [default: 5]
   -f, --fps <FPS>           Frames per second (10-30 recommended) [default: 15]
   -g, --geometry <WxH+X+Y>  Region geometry, skip interactive selection (WxH+X+Y)
@@ -134,6 +194,7 @@ Options:
       --fast                Skip palette optimization (faster, larger file)
       --keep-video          Keep intermediate video file
   -q, --quiet               Suppress status output
+      --gui                 Launch the graphical interface
   -h, --help                Print help
   -V, --version             Print version
 
@@ -144,11 +205,13 @@ Examples:
   wlgif -g 800x600+100+100  Skip selection, use geometry
   wlgif --fps 30 -w 640     30fps, scaled to 640px wide
   wlgif --backend xdg-desktop-portal    Use XDG portal backend (cross-compositor)
-  wlgif --backend wlroots               Use wlroots backend (supports slurp region selection)
+  wlgif --backend wlroots               Use native screencopy backend (wlroots)
+  wlgif --backend wf-recorder           Use the wf-recorder-based backend
 
 Dependencies:
-  portal:  xdg-desktop-portal, pipewire, gstreamer
-  wlr:     slurp, wf-recorder, ffmpeg
+  native (wlroots):  ffmpeg only (Sway, Hyprland, niri, ...)
+  wf-recorder:       slurp, wf-recorder, ffmpeg
+  portal:            xdg-desktop-portal, pipewire, gstreamer
 ```
 
 ### Tips
@@ -169,10 +232,18 @@ Dependencies:
 3. **PipeWire capture**: Receives video stream from compositor
 4. **GStreamer encoding**: Encodes stream to MP4
 
-### wlroots Backend
+### Native Screencopy Backend
+
+1. **Region selection**: `slurp` (CLI) or the built-in fullscreen overlay
+   (GUI, multi-monitor capable)
+2. **Capture**: the compositor's `zwlr_screencopy_manager_v1` delivers
+   frames of the selected region in-process
+3. **Encode**: frames are piped to `ffmpeg`
+
+### wf-recorder Backend
 
 1. **Region selection**: `slurp` draws a selection overlay
-2. **Capture**: `wf-recorder` records via wlroots screencopy protocol
+2. **Capture**: `wf-recorder` records via the wlroots screencopy protocol
 
 ### Backend Abstraction Layer to Gif
 
@@ -185,7 +256,8 @@ The two-pass encoding is why `wlgif` produces smaller, better-looking GIFs than 
 
 - **One output per recording.** A region that spills past the edge of the
   monitor it starts on is rejected with a message naming the outputs — not
-  silently clipped. Pick a region inside a single monitor.
+  silently clipped. Pick a region inside a single monitor (the GUI's
+  `Tab`/`←`/`→` switching lets you start the selection on any monitor).
 - **ffmpeg needs a video encoder.** The native backend prefers `libx264rgb`
   (exact pixels, best GIF palette) and falls back to `libx264`, then `mpeg4`.
   If none exist you get an error before recording starts, not after it.
