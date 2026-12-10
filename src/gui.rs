@@ -28,7 +28,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Minimum drag size (px) before a selection is accepted.
 const MIN_DRAG: f32 = 8.0;
@@ -154,6 +154,9 @@ struct WlgifApp {
     preview_tex_idx: usize,
     drag_start: Option<Pos2>,
     drag_cur: Option<Pos2>,
+    /// Set once the selection overlay has left fullscreen, so capture jobs
+    /// know it is safe to grab a frame. `true` whenever no overlay is up.
+    overlay_hidden: Arc<AtomicBool>,
 }
 
 impl WlgifApp {
@@ -207,6 +210,7 @@ impl WlgifApp {
             preview_tex_idx: 0,
             drag_start: None,
             drag_cur: None,
+            overlay_hidden: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -327,6 +331,8 @@ impl WlgifApp {
         self.drag_start = None;
         self.drag_cur = None;
         self.overlay_texture = None;
+        // The overlay is about to go fullscreen: capture jobs must wait.
+        self.overlay_hidden.store(false, Ordering::SeqCst);
         match open_capture(frame) {
             Ok((caps, index, shot)) => {
                 self.capture = Some(caps);
@@ -668,10 +674,15 @@ impl WlgifApp {
             backend_name,
         };
 
+        // Recording started from the main window means no overlay is up.
+        if !self.selecting && !self.overlay_active {
+            self.overlay_hidden.store(true, Ordering::SeqCst);
+        }
         let job = Arc::clone(&self.job);
         let stop = Arc::clone(&self.stop);
+        let hidden = Arc::clone(&self.overlay_hidden);
         std::thread::spawn(move || {
-            let result = record_and_convert(&params, &stop, &job);
+            let result = record_and_convert(&params, &stop, &job, &hidden);
             let state = match result {
                 Ok(()) => JobState {
                     phase: Phase::Done,
@@ -714,6 +725,9 @@ impl eframe::App for WlgifApp {
             ui.ctx()
                 .send_viewport_cmd(ViewportCommand::Fullscreen(false));
             self.overlay_active = false;
+            // Capture jobs may now grab a frame (after the settle delay in
+            // `wait_overlay_gone`).
+            self.overlay_hidden.store(true, Ordering::SeqCst);
         }
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1224,9 +1238,11 @@ fn record_and_convert(
     params: &CaptureJob,
     stop: &Arc<AtomicBool>,
     job: &Arc<Mutex<JobState>>,
+    overlay_hidden: &AtomicBool,
 ) -> Result<()> {
     // Screenshots are a single frame: no recording backend involved.
     if params.mode == Mode::Shot {
+        wait_overlay_gone(overlay_hidden);
         return capture_and_save(params);
     }
 
@@ -1280,6 +1296,25 @@ fn record_and_convert(
         }),
     )?;
     Ok(())
+}
+
+/// Wait until the selection overlay is no longer on screen before capturing.
+///
+/// In screenshot mode the capture is triggered the moment the drag ends, but
+/// the overlay only leaves fullscreen on the next UI frame, and the
+/// compositor needs another frame to stop compositing it. Grabbing a frame
+/// before that bakes the overlay (old snapshot, dimming, selection rect and
+/// the size label) into the shot.
+fn wait_overlay_gone(hidden: &AtomicBool) {
+    // Poll up to ~3 s for the UI to send the fullscreen-exit command.
+    for _ in 0..150 {
+        if hidden.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Let the compositor present a frame without the overlay on top.
+    std::thread::sleep(Duration::from_millis(300));
 }
 
 /// Capture the region (or the whole first output) as a single frame and
