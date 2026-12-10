@@ -19,6 +19,7 @@ pub const CUSTOM_VERSION: &str = const_format::formatcp!("{PKG_VERSION}+{BUILD_R
   wlgif --backend xdg-desktop-portal    Use XDG portal backend (cross-compositor)
   wlgif --backend wlroots               Use native screencopy backend (wlroots)
   wlgif --backend wf-recorder           Use the wf-recorder-based backend
+  wlgif --gui -s               Open the GUI in screenshot mode
 
 \x1b[1mDependencies:\x1b[0m
   native (wlroots):  ffmpeg only (Sway, Hyprland, niri, ...)
@@ -64,6 +65,10 @@ pub struct Args {
     /// Launch the graphical interface
     #[arg(long)]
     pub gui: bool,
+
+    /// Launch the GUI directly in screenshot mode (with --gui)
+    #[arg(short = 's', long)]
+    pub shot: bool,
 }
 
 /// Validate a frames-per-second value in the 1..=60 range.

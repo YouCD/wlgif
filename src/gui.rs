@@ -30,7 +30,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Minimum drag size (px) before a selection is accepted.
 const MIN_DRAG: f32 = 8.0;
@@ -52,7 +52,13 @@ const PALETTE: [[u8; 4]; 9] = [
 /// `(width, height, pixels)` plus the per-frame delay in seconds.
 type PreviewFrames = (Vec<(u32, u32, Vec<u8>)>, Vec<f32>);
 
-pub fn run(output_default: Option<&Path>) -> eframe::Result<()> {
+pub fn run(output_default: Option<&Path>, shot: bool) -> eframe::Result<()> {
+    // `-s`: capture a clean snapshot of the first output *before* the window
+    // exists. Wayland gives clients no way to hide or minimize themselves,
+    // so instead of hiding the GUI we keep it out of the image entirely: the
+    // selection overlay shows this snapshot and the screenshot is cropped
+    // from it — no live re-capture, so the window can never appear in it.
+    let preset = if shot { preset_snapshot() } else { None };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("wlgif")
@@ -64,8 +70,61 @@ pub fn run(output_default: Option<&Path>) -> eframe::Result<()> {
     eframe::run_native(
         "wlgif",
         options,
-        Box::new(move |cc| Ok(Box::new(WlgifApp::new(cc, output_default)))),
+        Box::new(move |cc| {
+            Ok(Box::new(WlgifApp::new(cc, output_default, shot, preset.clone())))
+        }),
     )
+}
+
+/// Capture the first output before any window exists — a clean background
+/// for `-s`. `None` when no screencopy compositor is reachable (the normal
+/// flow then applies, grim fallback included).
+fn preset_snapshot() -> Option<(RgbaShot, screenshot::OutputInfo)> {
+    let mut caps = match screenshot::Capture::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[wlgif] preset: screencopy unavailable ({e})");
+            return None;
+        }
+    };
+    let (output, info) = match caps.outputs().first().cloned() {
+        Some(p) => p,
+        None => {
+            eprintln!("[wlgif] preset: compositor reports no outputs");
+            return None;
+        }
+    };
+    let cap = match caps.capture_output(&output, false) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[wlgif] preset: capture failed: {e}");
+            return None;
+        }
+    };
+    let rgba = match screenshot::to_rgba8(&cap) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[wlgif] preset: pixel conversion failed: {e}");
+            return None;
+        }
+    };
+    eprintln!(
+        "[wlgif] preset: {} {}x{} (logical {}x{})",
+        info.name.as_deref().unwrap_or("?"),
+        cap.width,
+        cap.height,
+        info.width,
+        info.height
+    );
+    Some((
+        RgbaShot {
+            width: cap.width as usize,
+            height: cap.height as usize,
+            rgba,
+            info: shot_info_from(&cap, &info),
+        },
+        info,
+    ))
 }
 
 /// Output format for a capture job.
@@ -169,13 +228,18 @@ struct WlgifApp {
     preview_tex_idx: usize,
     drag_start: Option<Pos2>,
     drag_cur: Option<Pos2>,
-    /// Set once the selection overlay has left fullscreen, so capture jobs
-    /// know it is safe to grab a frame. `true` whenever no overlay is up.
-    overlay_hidden: Arc<AtomicBool>,
-    /// Region screenshot in flight (screencopy thread → annotation editor).
-    shot_capturing: bool,
-    /// Result slot written by the capture thread; polled by `ui`.
-    shot_rx: Arc<Mutex<Option<Result<ShotImage, String>>>>,
+    /// Open region selection automatically on the first frame (set by `-s`).
+    auto_select: bool,
+    /// Frames waited for winit to report the window's monitor before the
+    /// auto-selection gives up and proceeds anyway.
+    auto_select_wait: u32,
+    /// `-s` clean snapshot taken before the window existed (output 0), plus
+    /// its output info, and whether the current selection is using it.
+    preset_shot: Option<RgbaShot>,
+    preset_output: Option<screenshot::OutputInfo>,
+    /// Selection rect in snapshot pixels, recorded at drag end with the
+    /// same contain-fit transform the overlay used to display the snapshot.
+    snapshot_crop: Option<[usize; 4]>,
     /// The annotation editor is open (screenshot mode).
     annotating: bool,
     /// Original captured pixels — blur edits are rebuilt from these.
@@ -217,23 +281,33 @@ struct ShotImage {
 }
 
 impl WlgifApp {
-    fn new(cc: &eframe::CreationContext<'_>, output_default: Option<PathBuf>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        output_default: Option<PathBuf>,
+        shot: bool,
+        preset: Option<(RgbaShot, screenshot::OutputInfo)>,
+    ) -> Self {
         setup_fonts(cc);
 
-        // An explicit -o selects the mode by extension. With no -o the app
-        // defaults to GIF and generates a timestamped name in the pictures
-        // directory on each capture (see start_recording).
+        // An explicit -o selects the mode by extension. Without one, `-s`
+        // forces screenshot mode; otherwise the app defaults to GIF.
         let mode = match output_default
             .as_ref()
             .and_then(|p| p.extension().and_then(|e| e.to_str()))
         {
             Some("mp4") => Mode::Video,
             Some("png") => Mode::Shot,
-            _ => Mode::Gif,
+            _ => {
+                if shot {
+                    Mode::Shot
+                } else {
+                    Mode::Gif
+                }
+            }
         };
         let output = match &output_default {
             Some(p) => p.to_string_lossy().into_owned(),
-            None => crate::config::default_output("gif")
+            None => crate::config::default_output(mode.ext())
                 .to_string_lossy()
                 .into_owned(),
         };
@@ -267,9 +341,11 @@ impl WlgifApp {
             preview_tex_idx: 0,
             drag_start: None,
             drag_cur: None,
-            overlay_hidden: Arc::new(AtomicBool::new(true)),
-            shot_capturing: false,
-            shot_rx: Arc::new(Mutex::new(None)),
+            auto_select: shot,
+            auto_select_wait: 0,
+            preset_shot: preset.as_ref().map(|(s, _)| s.clone()),
+            preset_output: preset.map(|(_, i)| i),
+            snapshot_crop: None,
             annotating: false,
             base_shot: None,
             edit_w: 0,
@@ -372,8 +448,21 @@ impl WlgifApp {
     /// capture starts immediately — the result opens the annotation editor
     /// (satty-style flow) instead of being saved directly.
     fn finish_selection(&mut self, drag: Rect, window: Rect) {
+        eprintln!("[wlgif] finish_selection drag={drag:?} window={window:?}");
         if drag.width() > MIN_DRAG && drag.height() > MIN_DRAG {
             self.set_region(Some(Self::drag_to_region(drag, window, self.shot_info)));
+            // Record the selection in snapshot pixels by inverting the exact
+            // contain-fit transform the overlay used to display the
+            // snapshot. The crop then matches the drawn box by construction —
+            // no live re-capture, no coordinate round trip, and the GUI
+            // window can never appear in the shot.
+            if let Some((iw, ih, _)) = &self.screenshot_rgba {
+                self.snapshot_crop = Some(snapshot_crop_rect(drag, window, *iw as f32, *ih as f32));
+                eprintln!(
+                    "[wlgif] drag {:?} window {:?} crop {:?}",
+                    drag, window, self.snapshot_crop
+                );
+            }
             if self.mode == Mode::Shot {
                 self.start_shot_capture();
             }
@@ -405,19 +494,39 @@ impl WlgifApp {
     /// the screencopy protocol we fall back to `grim`, which captures the
     /// whole span and can't be switched — selection then only works on the
     /// (assumed) single/primary output.
-    fn start_selection(&mut self, frame: &eframe::Frame) {
+    fn start_selection(&mut self, frame: &eframe::Frame, ctx: &egui::Context, use_preset: bool) {
         self.notice = None;
         self.drag_start = None;
         self.drag_cur = None;
         self.overlay_texture = None;
-        // The overlay is about to go fullscreen: capture jobs must wait.
-        self.overlay_hidden.store(false, Ordering::SeqCst);
+        self.snapshot_crop = None;
         match open_capture(frame) {
             Ok((caps, index, shot)) => {
                 self.capture = Some(caps);
-                self.output_index = index;
-                self.screenshot_rgba = Some((shot.width, shot.height, shot.rgba));
-                self.shot_info = shot.info;
+                // `-s` flow: show the pre-window snapshot (clean — the GUI
+                // cannot be in it) on output 0. The live session still
+                // powers Tab switching to other outputs.
+                if use_preset && let (Some(p), Some(oi)) = (self.preset_shot.clone(), self.preset_output.clone())
+                {
+                    eprintln!(
+                        "[wlgif] selection: preset branch, snapshot {}x{}",
+                        p.width, p.height
+                    );
+                    self.output_index = 0;
+                    self.screenshot_rgba = Some((p.width, p.height, p.rgba));
+                    self.shot_info = p.info;
+                    // The overlay must sit on the preset's output so drag
+                    // coordinates match the displayed image.
+                    move_window_to_output(frame, &oi, ctx);
+                } else {
+                    eprintln!(
+                        "[wlgif] selection: live branch (use_preset={use_preset}, preset={})",
+                        self.preset_shot.is_some()
+                    );
+                    self.output_index = index;
+                    self.screenshot_rgba = Some((shot.width, shot.height, shot.rgba));
+                    self.shot_info = shot.info;
+                }
                 self.selecting = true;
             }
             Err(e) => {
@@ -446,6 +555,7 @@ impl WlgifApp {
         ctx: &egui::Context,
         target: usize,
     ) {
+        eprintln!("[wlgif] switch_to_output {target}");
         let Some(caps) = self.capture.as_mut() else {
             return;
         };
@@ -514,6 +624,7 @@ impl WlgifApp {
             return;
         }
         if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+            eprintln!("[wlgif] selection cancelled (Esc)");
             self.selecting = false;
             self.capture = None;
             ui.ctx().request_repaint();
@@ -570,7 +681,12 @@ impl WlgifApp {
             if let Some(handle) = &self.overlay_texture {
                 let tex = SizedTexture::from_handle(handle);
                 let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
-                ui.painter().image(tex.id, screen, uv, Color32::WHITE);
+                // Contain-fit (letterbox): the snapshot's aspect can differ
+                // from the window's — stretching would distort it and make
+                // the crop disagree with the drawn box. The crop inverts
+                // exactly this transform.
+                let (dest, _) = fit_image_rect(screen, *w as f32, *h as f32);
+                ui.painter().image(tex.id, dest, uv, Color32::WHITE);
             }
         }
 
@@ -787,6 +903,7 @@ impl WlgifApp {
     /// Screenshot mode: capture the selected region in the background, then
     /// open the annotation editor with the result (satty-style flow).
     fn start_shot_capture(&mut self) {
+        eprintln!("[wlgif] start_shot_capture region={:?}", self.region);
         // A still-unedited output is a generated default: refresh it so each
         // capture lands in its own timestamped file.
         if !self.output_edited {
@@ -807,30 +924,64 @@ impl WlgifApp {
             return;
         }
 
-        let region = self.region;
-        self.shot_capturing = true;
-        *self.job.lock().unwrap() = JobState {
-            phase: Phase::Recording,
-            started: Instant::now(),
-            duration: 0.0,
-            progress: 0.0,
-            message: "正在截取…".to_owned(),
-            output: None,
+        // Crop the snapshot the overlay displayed: WYSIWYG (the crop is the
+        // inverse of the display transform), clean (each snapshot was taken
+        // while the GUI window sat on a different output), and immune to
+        // live-capture quirks.
+        let Some(crop) = self.snapshot_crop.take() else {
+            *self.job.lock().unwrap() = JobState {
+                phase: Phase::Error,
+                started: Instant::now(),
+                duration: 0.0,
+                progress: 0.0,
+                message: "没有选区".to_owned(),
+                output: None,
+            };
+            return;
         };
+        match self.crop_snapshot_rect(crop) {
+            Some(img) => {
+                eprintln!("[wlgif] snapshot crop {:?} → {}x{}", crop, img.w, img.h);
+                self.begin_annotate(img);
+            }
+            None => {
+                *self.job.lock().unwrap() = JobState {
+                    phase: Phase::Error,
+                    started: Instant::now(),
+                    duration: 0.0,
+                    progress: 0.0,
+                    message: "选区为空".to_owned(),
+                    output: None,
+                };
+            }
+        }
+    }
 
-        let rx = Arc::clone(&self.shot_rx);
-        let hidden = Arc::clone(&self.overlay_hidden);
-        std::thread::spawn(move || {
-            // Wait for the selection overlay to leave the screen so it is
-            // not baked into the shot.
-            wait_overlay_gone(&hidden);
-            *rx.lock().unwrap() = Some(capture_region_shot(region.as_ref()));
-        });
+    /// Crop `[x0, y0, x1, y1]` (snapshot pixels, clamped to the image) out
+    /// of the currently displayed snapshot. `None` when the rect is empty.
+    fn crop_snapshot_rect(&self, [x0, y0, x1, y1]: [usize; 4]) -> Option<ShotImage> {
+        let (pw, ph, rgba) = self.screenshot_rgba.as_ref()?;
+        let (pw, ph) = (*pw, *ph);
+        let (x0, y0) = (x0.min(pw), y0.min(ph));
+        let (x1, y1) = (x1.min(pw), y1.min(ph));
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+        for y in y0..y1 {
+            let start = (y * pw + x0) * 4;
+            let end = (y * pw + x1) * 4;
+            out.extend_from_slice(&rgba[start..end]);
+        }
+        Some(ShotImage {
+            w: x1 - x0,
+            h: y1 - y0,
+            rgba: out,
+        })
     }
 
     /// Open the annotation editor with a freshly captured region.
     fn begin_annotate(&mut self, img: ShotImage) {
-        self.shot_capturing = false;
         self.edit_w = img.w;
         self.edit_h = img.h;
         self.edit_rgba = img.rgba.clone();
@@ -958,7 +1109,7 @@ impl WlgifApp {
         if let Some(i) = self.move_sel
             && i < self.shapes.len()
         {
-            let b = Self::sel_bbox(&self.shapes[i]);
+            let b = Self::sel_bbox(&self.shapes[i], &ctx);
             let pad = 6.0;
             let r = Rect::from_two_pos(
                 to_screen([b[0] - pad, b[1] - pad]),
@@ -1078,10 +1229,13 @@ impl WlgifApp {
                 && i < self.shapes.len()
             {
                 let ip = to_image(p);
-                for pt in self.shapes[i].points.iter_mut() {
-                    pt[0] = ip[0] + g[0];
-                    pt[1] = ip[1] + g[1];
-                }
+                // Translate by the delta from the shape's anchor: every
+                // point shifts by the same amount (overwriting each point
+                // with the cursor position would collapse the shape).
+                let new0 = [ip[0] + g[0], ip[1] + g[1]];
+                let dx = new0[0] - self.shapes[i].points[0][0];
+                let dy = new0[1] - self.shapes[i].points[0][1];
+                annotate::translate(&mut self.shapes[i].points, dx, dy);
             }
             if released {
                 self.move_sel = None;
@@ -1162,9 +1316,10 @@ impl WlgifApp {
         None
     }
 
-    /// Bounding box `[x0, y0, x1, y1]` of a shape in image coordinates
-    /// (text gets an estimated extent).
-    fn sel_bbox(s: &AnnShape) -> [f32; 4] {
+    /// Bounding box `[x0, y0, x1, y1]` of a shape in image coordinates.
+    /// Text extent is measured with the same layout the painter uses, so
+    /// the outline hugs the rendered glyphs.
+    fn sel_bbox(s: &AnnShape, ctx: &egui::Context) -> [f32; 4] {
         let mut x0 = f32::INFINITY;
         let mut y0 = f32::INFINITY;
         let mut x1 = f32::NEG_INFINITY;
@@ -1177,8 +1332,11 @@ impl WlgifApp {
         }
         if s.tool == Tool::Text {
             let size = annotate::text_size(s.stroke);
-            x1 = x1.max(x0 + s.text.chars().count() as f32 * size * 0.55);
-            y1 = y1.max(y0 + size * 1.2);
+            let galley = ctx.fonts_mut(|f| {
+                f.layout_no_wrap(s.text.clone(), FontId::proportional(size), Color32::WHITE)
+            });
+            x1 = x1.max(x0 + galley.size().x);
+            y1 = y1.max(y0 + galley.size().y.max(size));
         }
         [x0, y0, x1, y1]
     }
@@ -1583,24 +1741,22 @@ impl WlgifApp {
 
 impl eframe::App for WlgifApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        // Pick up the finished region capture and open the editor.
-        if self.shot_capturing {
-            ui.ctx().request_repaint();
-            let result = self.shot_rx.lock().unwrap().take();
-            match result {
-                Some(Ok(img)) => self.begin_annotate(img),
-                Some(Err(e)) => {
-                    self.shot_capturing = false;
-                    *self.job.lock().unwrap() = JobState {
-                        phase: Phase::Error,
-                        started: Instant::now(),
-                        duration: 0.0,
-                        progress: 0.0,
-                        message: format!("截图失败: {e}"),
-                        output: None,
-                    };
-                }
-                None => {}
+        // `-s`: jump straight into region selection. Wait until winit
+        // reports the window's monitor — it is `None` on the very first
+        // frames (the window is not mapped yet), and without it the output
+        // matching fails and selection falls back to grim (no multi-monitor
+        // support). A frame budget keeps this from spinning forever.
+        if self.auto_select && !self.selecting && !self.annotating {
+            let has_monitor = frame
+                .winit_window()
+                .map(|w| w.current_monitor().is_some())
+                .unwrap_or(false);
+            self.auto_select_wait += 1;
+            if has_monitor || self.auto_select_wait > 30 {
+                self.auto_select = false;
+                self.start_selection(frame, ui.ctx(), true);
+            } else {
+                ui.ctx().request_repaint();
             }
         }
 
@@ -1614,13 +1770,10 @@ impl eframe::App for WlgifApp {
             self.overlay_active = true;
         }
         if !want_fullscreen && self.overlay_active {
-            // Selection finished or cancelled: leave fullscreen. Capture
-            // jobs may now grab a frame (after the settle delay in
-            // `wait_overlay_gone`).
+            // Selection finished or cancelled: leave fullscreen.
             ui.ctx()
                 .send_viewport_cmd(ViewportCommand::Fullscreen(false));
             self.overlay_active = false;
-            self.overlay_hidden.store(true, Ordering::SeqCst);
         }
 
         if self.selecting {
@@ -1667,7 +1820,7 @@ impl eframe::App for WlgifApp {
             // Region selection
             ui.horizontal(|ui| {
                 if ui.button("选择区域…").clicked() {
-                    self.start_selection(frame);
+                    self.start_selection(frame, ui.ctx(), false);
                 }
                 if self.region.is_some() && ui.button("清除").clicked() {
                     self.set_region(None);
@@ -1903,6 +2056,7 @@ fn shot_info_from(cap: &screenshot::Captured, info: &screenshot::OutputInfo) -> 
 }
 
 /// A captured frame as flat RGBA pixels plus the output's global geometry.
+#[derive(Clone)]
 struct RgbaShot {
     width: usize,
     height: usize,
@@ -1953,6 +2107,28 @@ fn match_output_index(caps: &screenshot::Capture, frame: &eframe::Frame) -> Resu
         }
     }
     Ok(best.map(|(_, i)| i).unwrap_or(0))
+}
+
+/// Contain-fit an image of size `iw × ih` into `area`, centered: returns the
+/// destination rect and the uniform scale. Display and crop share this so
+/// they can never disagree.
+fn fit_image_rect(area: Rect, iw: f32, ih: f32) -> (Rect, f32) {
+    let s = (area.width() / iw.max(1.0)).min(area.height() / ih.max(1.0)).max(0.001);
+    let dest = Rect::from_center_size(area.center(), Vec2::new(iw * s, ih * s));
+    (dest, s)
+}
+
+/// Selection rect in snapshot pixels: the exact inverse of the contain-fit
+/// display transform, so the crop always equals the drawn box. Shared by
+/// `finish_selection` and the tests so the two cannot drift.
+fn snapshot_crop_rect(drag: Rect, window: Rect, iw: f32, ih: f32) -> [usize; 4] {
+    let (fit, s) = fit_image_rect(window, iw, ih);
+    [
+        ((drag.left() - fit.min.x) / s).floor().max(0.0) as usize,
+        ((drag.top() - fit.min.y) / s).floor().max(0.0) as usize,
+        ((drag.right() - fit.min.x) / s).ceil().min(iw) as usize,
+        ((drag.bottom() - fit.min.y) / s).ceil().min(ih) as usize,
+    ]
 }
 
 /// Move the overlay window onto the monitor matching `info`'s geometry —
@@ -2205,18 +2381,6 @@ fn record_and_convert(
 /// compositor needs another frame to stop compositing it. Grabbing a frame
 /// before that bakes the overlay (old snapshot, dimming, selection rect and
 /// the size label) into the shot.
-fn wait_overlay_gone(hidden: &AtomicBool) {
-    // Poll up to ~3 s for the UI to send the fullscreen-exit command.
-    for _ in 0..150 {
-        if hidden.load(Ordering::SeqCst) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Let the compositor present a frame without the overlay on top.
-    std::thread::sleep(Duration::from_millis(300));
-}
-
 /// Closed corner list of the rect `a`→`b` (for edge hit tests).
 fn rect_corners_img(a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]> {
     vec![a, [b[0], a[1]], b, [a[0], b[1]], a]
@@ -2238,18 +2402,6 @@ fn dist_point_seg(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
 
 /// Capture the selected region (or the whole first output) as flat RGBA.
 /// Used by the screenshot → annotation-editor flow.
-fn capture_region_shot(region: Option<&Region>) -> Result<ShotImage, String> {
-    let mut caps = screenshot::Capture::new()?;
-    let (output, (x, y, w, h)) = screenshot::pick_output(&caps.outputs(), region)?;
-    let cap = caps.capture_output_region(&output, x, y, w, h, true)?;
-    let rgba = screenshot::to_rgba8(&cap)?;
-    Ok(ShotImage {
-        w: cap.width as usize,
-        h: cap.height as usize,
-        rgba,
-    })
-}
-
 /// Font bytes for on-save text rasterization: prefer an installed CJK font,
 /// fall back to egui's built-in fonts.
 fn default_font_bytes() -> Option<Vec<u8>> {
@@ -2273,6 +2425,43 @@ fn default_font_bytes() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The crop must be the exact inverse of the contain-fit display: for
+    /// any window/snapshot aspect and scale, mapping the drawn box into
+    /// snapshot pixels and back through the display transform must round-trip.
+    #[test]
+    fn snapshot_crop_inverts_display_fit() {
+        // (window w,h) x (snapshot w,h): 1.25x & 1.5x scales, mismatched
+        // aspects (letterbox bars), and an extreme ultrawide snapshot.
+        let cases = [
+            ((1536.0, 864.0), (1920.0, 1080.0)),
+            ((2560.0, 1440.0), (3840.0, 2160.0)),
+            ((1200.0, 800.0), (1920.0, 1080.0)),
+            ((800.0, 600.0), (3840.0, 1080.0)),
+        ];
+        for (win, snap) in cases {
+            let window = Rect::from_min_size(Pos2::ZERO, Vec2::new(win.0, win.1));
+            let (fit, s) = fit_image_rect(window, snap.0, snap.1);
+            // Draw the box inside the fitted image (a box spilling into the
+            // letterbox bars clamps to the image edge — also correct, but not
+            // round-trippable).
+            let drag = Rect::from_min_max(
+                Pos2::new(fit.min.x + fit.width() * 0.1, fit.min.y + fit.height() * 0.1),
+                Pos2::new(fit.min.x + fit.width() * 0.5, fit.min.y + fit.height() * 0.4),
+            );
+            let crop = snapshot_crop_rect(drag, window, snap.0, snap.1);
+            assert!(crop[2] > crop[0] && crop[3] > crop[1], "{win:?} {snap:?} {crop:?}");
+            // Back through the display transform.
+            let back = Rect::from_min_max(
+                Pos2::new(fit.min.x + crop[0] as f32 * s, fit.min.y + crop[1] as f32 * s),
+                Pos2::new(fit.min.x + crop[2] as f32 * s, fit.min.y + crop[3] as f32 * s),
+            );
+            assert!((back.left() - drag.left()).abs() < 1.0, "{win:?} {snap:?} {back:?}");
+            assert!((back.top() - drag.top()).abs() < 1.0, "{win:?} {snap:?} {back:?}");
+            assert!((back.right() - drag.right()).abs() < 1.5, "{win:?} {snap:?} {back:?}");
+            assert!((back.bottom() - drag.bottom()).abs() < 1.5, "{win:?} {snap:?} {back:?}");
+        }
+    }
 
     /// Build a small 3-frame animated GIF in memory (red/green/blue).
     fn make_gif() -> Vec<u8> {

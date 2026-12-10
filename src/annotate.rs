@@ -76,6 +76,17 @@ impl Shape {
 }
 
 /// Gaussian blur sigma (pixels) — uniform strength, like satty.
+/// Translate every point by `(dx, dy)` — a shape move must preserve its
+/// size, so each point shifts by the same delta (never overwrite them all
+/// with one position).
+pub fn translate(points: &mut [[f32; 2]], dx: f32, dy: f32) {
+    for pt in points.iter_mut() {
+        pt[0] += dx;
+        pt[1] += dy;
+    }
+}
+
+/// Gaussian blur sigma (pixels) — uniform strength, like satty.
 pub const BLUR_SIGMA: f32 = 8.0;
 
 /// Render the final image: apply every blur to the base pixels, then draw
@@ -514,6 +525,16 @@ mod tests {
 
     fn blank(w: usize, h: usize) -> Vec<u8> {
         vec![0u8; w * h * 4]
+    }
+
+    #[test]
+    fn translate_preserves_shape_size() {
+        let mut pts = vec![[10.0, 10.0], [50.0, 40.0]];
+        translate(&mut pts, 5.0, -3.0);
+        assert_eq!(pts, vec![[15.0, 7.0], [55.0, 37.0]]);
+        // Size unchanged.
+        assert_eq!(pts[1][0] - pts[0][0], 40.0);
+        assert_eq!(pts[1][1] - pts[0][1], 30.0);
     }
 
     #[test]

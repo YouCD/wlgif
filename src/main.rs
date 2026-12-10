@@ -47,9 +47,12 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "gui")]
     if args.gui {
-        gui::run(args.output.as_deref())
+        gui::run(args.output.as_deref(), args.shot)
             .map_err(|e| anyhow::anyhow!("failed to run GUI: {e:?}"))?;
         return Ok(());
+    }
+    if args.shot {
+        bail!("-s/--shot 只在 --gui 模式下有效");
     }
 
     // CLI is GIF-only. An explicit -o must be .gif; with no -o, default to a
