@@ -1,213 +1,16 @@
-//! satty-style annotation model and a CPU rasterizer.
+//! CPU shape rasterization: the software rasterizer behind [`super::render`].
 //!
 //! Live editing is drawn with the egui painter (fast, GPU); saving runs the
-//! same geometry through this software rasterizer so the exported PNG matches
-//! the on-screen preview. Blur is baked into the pixel buffer with a
-//! separable Gaussian blur.
+//! same geometry through this rasterizer so the exported PNG matches the
+//! on-screen preview.
 
-/// Annotation tools.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tool {
-    Move,
-    Rect,
-    Ellipse,
-    Arrow,
-    Line,
-    Pencil,
-    Blur,
-    Text,
-}
-
-impl Tool {
-    /// Short label for the toolbar button.
-    pub fn label(self) -> &'static str {
-        match self {
-            Tool::Move => "移动",
-            Tool::Rect => "矩形",
-            Tool::Ellipse => "椭圆",
-            Tool::Arrow => "箭头",
-            Tool::Line => "直线",
-            Tool::Pencil => "铅笔",
-            Tool::Blur => "模糊",
-            Tool::Text => "文本",
-        }
-    }
-
-    /// All tools in toolbar order.
-    pub const ALL: [Tool; 8] = [
-        Tool::Move,
-        Tool::Rect,
-        Tool::Ellipse,
-        Tool::Arrow,
-        Tool::Line,
-        Tool::Pencil,
-        Tool::Blur,
-        Tool::Text,
-    ];
-}
-
-/// One annotation. Points are in image pixel coordinates:
-/// - `Rect` / `Blur`: `[top_left, bottom_right]`
-/// - `Ellipse`: bounding box `[top_left, bottom_right]`
-/// - `Line` / `Arrow`: `[from, to]`
-/// - `Pencil`: polyline points
-/// - `Text`: `[anchor]` (top-left of the text), with `text` set
-#[derive(Clone, Debug)]
-pub struct Shape {
-    pub tool: Tool,
-    pub points: Vec<[f32; 2]>,
-    /// RGBA color.
-    pub color: [u8; 4],
-    /// Stroke width in image pixels.
-    pub stroke: f32,
-    pub text: String,
-}
-
-impl Shape {
-    pub fn new(tool: Tool, points: Vec<[f32; 2]>, color: [u8; 4], stroke: f32) -> Self {
-        Self {
-            tool,
-            points,
-            color,
-            stroke,
-            text: String::new(),
-        }
-    }
-}
-
-/// Gaussian blur sigma (pixels) — uniform strength, like satty.
-/// Translate every point by `(dx, dy)` — a shape move must preserve its
-/// size, so each point shifts by the same delta (never overwrite them all
-/// with one position).
-pub fn translate(points: &mut [[f32; 2]], dx: f32, dy: f32) {
-    for pt in points.iter_mut() {
-        pt[0] += dx;
-        pt[1] += dy;
-    }
-}
-
-/// Gaussian blur sigma (pixels) — uniform strength, like satty.
-pub const BLUR_SIGMA: f32 = 8.0;
-
-/// Render the final image: apply every blur to the base pixels, then draw
-/// every other shape on top. `font_bytes` is needed for `Text` shapes.
-pub fn render(
-    width: usize,
-    height: usize,
-    base: &[u8],
-    shapes: &[Shape],
-    font_bytes: Option<&[u8]>,
-) -> Vec<u8> {
-    let mut buf = base.to_vec();
-    for s in shapes.iter().filter(|s| s.tool == Tool::Blur) {
-        if let Some(r) = blur_rect(s) {
-            gaussian_blur_rect(&mut buf, width, height, r, BLUR_SIGMA);
-        }
-    }
-    for s in shapes.iter().filter(|s| s.tool != Tool::Blur) {
-        draw_shape(&mut buf, width, height, s, font_bytes);
-    }
-    buf
-}
-
-/// Bounding rect of a `Rect`/`Blur` shape, clamped to the image.
-pub fn blur_rect(s: &Shape) -> Option<(usize, usize, usize, usize)> {
-    if s.points.len() < 2 {
-        return None;
-    }
-    let x0 = s.points[0][0].min(s.points[1][0]);
-    let y0 = s.points[0][1].min(s.points[1][1]);
-    let x1 = s.points[0][0].max(s.points[1][0]);
-    let y1 = s.points[0][1].max(s.points[1][1]);
-    Some((
-        x0.floor().max(0.0) as usize,
-        y0.floor().max(0.0) as usize,
-        x1.ceil() as usize,
-        y1.ceil() as usize,
-    ))
-}
-
-/// Separable Gaussian blur over the rect `[x0, x1) × [y0, y1)` of an RGBA
-/// buffer (alpha untouched). Used both for saving and for the live preview
-/// texture, so blur edits are undoable by re-running it from the base image.
-pub fn gaussian_blur_rect(
-    buf: &mut [u8],
-    width: usize,
-    height: usize,
-    (x0, y0, x1, y1): (usize, usize, usize, usize),
-    sigma: f32,
-) {
-    let x0 = x0.min(width);
-    let y0 = y0.min(height);
-    let x1 = x1.min(width);
-    let y1 = y1.min(height);
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    let radius = (sigma * 3.0).ceil() as usize;
-    if radius == 0 {
-        return;
-    }
-    // Build the 1D kernel.
-    let mut kernel = vec![0f32; radius * 2 + 1];
-    let mut sum = 0.0f32;
-    for (i, k) in kernel.iter_mut().enumerate() {
-        let d = i as f32 - radius as f32;
-        *k = (-(d * d) / (2.0 * sigma * sigma)).exp();
-        sum += *k;
-    }
-    for k in kernel.iter_mut() {
-        *k /= sum;
-    }
-
-    // Horizontal pass into a scratch copy (only the rect is touched).
-    let rw = x1 - x0;
-    let rh = y1 - y0;
-    let mut scratch = vec![0u8; rw * rh * 4];
-    for y in 0..rh {
-        for x in 0..rw {
-            let mut acc = [0.0f32; 3];
-            for (k, &w) in kernel.iter().enumerate() {
-                let sx = x as isize + k as isize - radius as isize;
-                // Clamp at the rect border.
-                let sx = sx.clamp(0, rw as isize - 1) as usize;
-                let src = &buf[((y0 + y) * width + (x0 + sx)) * 4..][..3];
-                for c in 0..3 {
-                    acc[c] += src[c] as f32 * w;
-                }
-            }
-            let dst = &mut scratch[(y * rw + x) * 4..][..4];
-            for c in 0..3 {
-                dst[c] = acc[c].round().clamp(0.0, 255.0) as u8;
-            }
-            dst[3] = buf[((y0 + y) * width + (x0 + x)) * 4 + 3];
-        }
-    }
-    // Vertical pass back into the buffer.
-    for y in 0..rh {
-        for x in 0..rw {
-            let mut acc = [0.0f32; 3];
-            for (k, &w) in kernel.iter().enumerate() {
-                let sy = y as isize + k as isize - radius as isize;
-                let sy = sy.clamp(0, rh as isize - 1) as usize;
-                let src = &scratch[(sy * rw + x) * 4..][..3];
-                for c in 0..3 {
-                    acc[c] += src[c] as f32 * w;
-                }
-            }
-            let dst = &mut buf[((y0 + y) * width + (x0 + x)) * 4..][..3];
-            for c in 0..3 {
-                dst[c] = acc[c].round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-}
+use super::{Shape, Tool};
 
 // ---------------------------------------------------------------------------
 // Shape rasterization
 // ---------------------------------------------------------------------------
 
-fn draw_shape(buf: &mut [u8], width: usize, height: usize, s: &Shape, font: Option<&[u8]>) {
+pub(crate) fn draw_shape(buf: &mut [u8], width: usize, height: usize, s: &Shape, font: Option<&[u8]>) {
     match s.tool {
         Tool::Rect => {
             if s.points.len() >= 2 {
@@ -262,7 +65,7 @@ fn blend(buf: &mut [u8], idx: usize, color: [u8; 4], a: f32) {
 }
 
 /// Anti-aliased stroke over a polyline. `closed` connects last→first.
-fn stroke_polyline(
+pub(crate) fn stroke_polyline(
     buf: &mut [u8],
     width: usize,
     height: usize,
@@ -376,7 +179,7 @@ fn stroke_ellipse(
 }
 
 /// Line from `a` to `b` with a filled triangular head at `b`.
-fn draw_arrow(
+pub(crate) fn draw_arrow(
     buf: &mut [u8],
     width: usize,
     height: usize,
@@ -517,102 +320,4 @@ fn draw_text(
 /// preview and the saved raster so both stay in sync.
 pub fn text_size(stroke: f32) -> f32 {
     (stroke * 5.0).clamp(12.0, 120.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn blank(w: usize, h: usize) -> Vec<u8> {
-        vec![0u8; w * h * 4]
-    }
-
-    #[test]
-    fn translate_preserves_shape_size() {
-        let mut pts = vec![[10.0, 10.0], [50.0, 40.0]];
-        translate(&mut pts, 5.0, -3.0);
-        assert_eq!(pts, vec![[15.0, 7.0], [55.0, 37.0]]);
-        // Size unchanged.
-        assert_eq!(pts[1][0] - pts[0][0], 40.0);
-        assert_eq!(pts[1][1] - pts[0][1], 30.0);
-    }
-
-    #[test]
-    fn line_rasterizer_covers_midline() {
-        let mut buf = blank(20, 20);
-        stroke_polyline(
-            &mut buf,
-            20,
-            20,
-            &[[2.0, 10.0], [18.0, 10.0]],
-            [255, 0, 0, 255],
-            3.0,
-            false,
-        );
-        // Midline pixel is fully red.
-        let p = &buf[(10 * 20 + 10) * 4..][..3];
-        assert_eq!(p, &[255, 0, 0]);
-        // Far away stays black.
-        let p = &buf[(0 * 20 + 0) * 4..][..3];
-        assert_eq!(p, &[0, 0, 0]);
-    }
-
-    #[test]
-    fn blur_changes_pixels_but_not_outside() {
-        let mut buf = blank(30, 30);
-        // White square in the middle of black.
-        for y in 12..18 {
-            for x in 12..18 {
-                let p = &mut buf[(y * 30 + x) * 4..][..3];
-                p.copy_from_slice(&[255, 255, 255]);
-            }
-        }
-        gaussian_blur_rect(&mut buf, 30, 30, (10, 10, 20, 20), BLUR_SIGMA);
-        // The corner of the square is no longer pure white.
-        let p = &buf[(12 * 30 + 12) * 4..][..3];
-        assert!(p[0] < 255);
-        // Outside the rect is untouched.
-        let p = &buf[(2 * 30 + 2) * 4..][..3];
-        assert_eq!(p, &[0, 0, 0]);
-    }
-
-    #[test]
-    fn render_applies_blur_then_shapes() {
-        let base = blank(40, 40);
-        let shapes = vec![
-            Shape::new(
-                Tool::Blur,
-                vec![[5.0, 5.0], [20.0, 20.0]],
-                [0, 0, 0, 255],
-                1.0,
-            ),
-            Shape::new(
-                Tool::Line,
-                vec![[2.0, 30.0], [38.0, 30.0]],
-                [0, 255, 0, 255],
-                3.0,
-            ),
-        ];
-        let out = render(40, 40, &base, &shapes, None);
-        // The green line made it through.
-        let p = &out[(30 * 40 + 20) * 4..][..3];
-        assert_eq!(p, &[0, 255, 0]);
-    }
-
-    #[test]
-    fn arrow_head_is_filled() {
-        let mut buf = blank(60, 60);
-        draw_arrow(&mut buf, 60, 60, [5.0, 5.0], [50.0, 50.0], [255, 255, 255, 255], 3.0);
-        // Somewhere inside the head triangle must be white.
-        let mut found = false;
-        for py in 40..55 {
-            for px in 40..55 {
-                let p = &buf[(py * 60 + px) * 4..][..3];
-                if *p == [255, 255, 255] {
-                    found = true;
-                }
-            }
-        }
-        assert!(found, "arrow head not filled");
-    }
 }

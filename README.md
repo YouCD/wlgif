@@ -86,8 +86,8 @@ automatically so Chinese text renders.
   index are shown); the selection lands in global screen coordinates, so a
   region picked on the second monitor records correctly.
 - **Native selection, no slurp**: the overlay screenshots the screen via the
-  screencopy protocol itself (falling back to `grim` on compositors without
-  the protocol), so it never shells out to `slurp`.
+  screencopy protocol itself (pure wayland-client, no external helper), so it
+  never shells out to `slurp` or `grim`.
 
 ### Dependencies
 

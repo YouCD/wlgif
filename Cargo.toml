@@ -51,9 +51,8 @@ time = { version = "0.3", default-features = false, features = ["std", "local-of
 toml = "0.8"
 tokio = { version = "1.49.0", features = ["full"] }
 # Native screencopy (wlroots compositors) — used by the CLI's native
-# recording backend and the GUI's screen snapshot; `grim` remains the GUI
-# fallback for compositors that don't implement the protocol. `unstable`
-# enables `zxdg-output-v1` for reliable logical output geometry.
+# recording backend and by every GUI capture (no external capture helper).
+# `unstable` enables `zxdg-output-v1` for reliable logical output geometry.
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", default-features = false, features = ["client", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
