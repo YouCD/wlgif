@@ -30,7 +30,11 @@ pub fn config_path() -> PathBuf {
         .ok()
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var("HOME").ok().map(|h| Path::new(&h).join(".config")))
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| Path::new(&h).join(".config"))
+        })
         .unwrap_or_else(|| PathBuf::from(".config"));
     base.join("wlgif").join("config.toml")
 }
@@ -82,7 +86,11 @@ pub fn pictures_dir() -> PathBuf {
 /// The directory captures go to: config `output_dir` wins, then
 /// `$XDG_PICTURES_DIR`, then `~/Pictures`.
 pub fn output_dir() -> PathBuf {
-    if let Some(dir) = load().output_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(dir) = load()
+        .output_dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         return expand(dir);
     }
     pictures_dir()
@@ -111,10 +119,8 @@ fn timestamp_now() -> String {
     use time::format_description;
     let fmt = format_description::parse_borrowed::<3>("[year][month][day]_[hour][minute][second]")
         .expect("static format string is valid");
-    let now = time::OffsetDateTime::now_local()
-        .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-    now.format(&fmt)
-        .unwrap_or_else(|_| "unknown".to_owned())
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    now.format(&fmt).unwrap_or_else(|_| "unknown".to_owned())
 }
 
 #[cfg(test)]
@@ -163,7 +169,12 @@ mod tests {
         // default_output lands a timestamped name in that directory.
         let p = default_output("gif");
         assert_eq!(p.parent().unwrap(), home.join("captures"));
-        assert!(p.file_name().unwrap().to_string_lossy().starts_with("output_"));
+        assert!(
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("output_")
+        );
         assert!(p.to_string_lossy().ends_with(".gif"));
 
         unsafe {

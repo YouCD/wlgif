@@ -79,7 +79,7 @@ gst-inspect-1.0 filesink
 The wlr backend requires a wlroots-based compositor and:
 
 ```sh
-which slurp wf-recorder ffmpeg
+which wf-recorder ffmpeg
 ```
 
 ## Nix Flake Integration

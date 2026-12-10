@@ -10,7 +10,13 @@ use super::{Shape, Tool};
 // Shape rasterization
 // ---------------------------------------------------------------------------
 
-pub(crate) fn draw_shape(buf: &mut [u8], width: usize, height: usize, s: &Shape, font: Option<&[u8]>) {
+pub(crate) fn draw_shape(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    s: &Shape,
+    font: Option<&[u8]>,
+) {
     match s.tool {
         Tool::Rect => {
             if s.points.len() >= 2 {
@@ -20,7 +26,15 @@ pub(crate) fn draw_shape(buf: &mut [u8], width: usize, height: usize, s: &Shape,
         }
         Tool::Ellipse => {
             if s.points.len() >= 2 {
-                stroke_ellipse(buf, width, height, s.points[0], s.points[1], s.color, s.stroke);
+                stroke_ellipse(
+                    buf,
+                    width,
+                    height,
+                    s.points[0],
+                    s.points[1],
+                    s.color,
+                    s.stroke,
+                );
             }
         }
         Tool::Line => {
@@ -35,12 +49,22 @@ pub(crate) fn draw_shape(buf: &mut [u8], width: usize, height: usize, s: &Shape,
         }
         Tool::Arrow => {
             if s.points.len() >= 2 {
-                draw_arrow(buf, width, height, s.points[0], s.points[1], s.color, s.stroke);
+                draw_arrow(
+                    buf,
+                    width,
+                    height,
+                    s.points[0],
+                    s.points[1],
+                    s.color,
+                    s.stroke,
+                );
             }
         }
         Tool::Text => {
             if let (Some(anchor), Some(font)) = (s.points.first(), font) {
-                draw_text(buf, width, height, *anchor, &s.text, s.color, s.stroke, font);
+                draw_text(
+                    buf, width, height, *anchor, &s.text, s.color, s.stroke, font,
+                );
             }
         }
         Tool::Move => {}
@@ -309,7 +333,12 @@ fn draw_text(
                 if coverage <= 0.0 || gx >= width as u32 || gy >= height as u32 {
                     return;
                 }
-                blend(buf, gy as usize * width + gx as usize, color, coverage.min(1.0));
+                blend(
+                    buf,
+                    gy as usize * width + gx as usize,
+                    color,
+                    coverage.min(1.0),
+                );
             });
         }
         x += advance;

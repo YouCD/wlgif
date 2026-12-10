@@ -38,7 +38,6 @@ impl Default for OutputInfo {
     }
 }
 
-
 /// Output-local rect in pixels: `(x, y, width, height)`.
 pub type LocalRect = (i32, i32, i32, i32);
 
@@ -201,5 +200,4 @@ mod tests {
         let err = resolve_region(&outputs, &region(3000, 2000, 100, 100)).unwrap_err();
         assert!(err.contains("outside every known output"), "{err}");
     }
-
 }

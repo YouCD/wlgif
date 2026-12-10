@@ -3,8 +3,10 @@
 use super::*;
 
 /// `None` without layer-shell or when nothing enters in time.
-pub(crate) fn preset_snapshots()
--> (Vec<Option<(RgbaShot, screenshot::OutputInfo)>>, Option<usize>) {
+pub(crate) fn preset_snapshots() -> (
+    Vec<Option<(RgbaShot, screenshot::OutputInfo)>>,
+    Option<usize>,
+) {
     let mut caps = match screenshot::Capture::new() {
         Ok(c) => c,
         Err(e) => {
@@ -176,7 +178,9 @@ impl Default for ShotInfo {
 ///
 /// Returns the live screencopy session (kept by the caller so the selection
 /// can be switched to other outputs), the output's index, and the shot.
-pub(crate) fn open_capture(frame: &eframe::Frame) -> Result<(screenshot::Capture, usize, RgbaShot)> {
+pub(crate) fn open_capture(
+    frame: &eframe::Frame,
+) -> Result<(screenshot::Capture, usize, RgbaShot)> {
     let mut caps = screenshot::Capture::new().map_err(|e| anyhow::anyhow!("{e}"))?;
     let index = match_output_index(&caps, frame)?;
     // Clone the pair: `capture_output` takes `&mut self`, and the borrow of
@@ -199,7 +203,10 @@ pub(crate) fn open_capture(frame: &eframe::Frame) -> Result<(screenshot::Capture
 /// implemented by every current compositor; if it is missing we have no
 /// logical geometry, so assume an unscaled output at the origin (correct for
 /// single-monitor setups, best effort otherwise).
-pub(crate) fn shot_info_from(cap: &screenshot::Captured, info: &screenshot::OutputInfo) -> ShotInfo {
+pub(crate) fn shot_info_from(
+    cap: &screenshot::Captured,
+    info: &screenshot::OutputInfo,
+) -> ShotInfo {
     if info.width == 0 || info.height == 0 {
         ShotInfo {
             origin_x: 0,
@@ -275,7 +282,9 @@ fn match_output_index(caps: &screenshot::Capture, frame: &eframe::Frame) -> Resu
 /// destination rect and the uniform scale. Display and crop share this so
 /// they can never disagree.
 pub(crate) fn fit_image_rect(area: Rect, iw: f32, ih: f32) -> (Rect, f32) {
-    let s = (area.width() / iw.max(1.0)).min(area.height() / ih.max(1.0)).max(0.001);
+    let s = (area.width() / iw.max(1.0))
+        .min(area.height() / ih.max(1.0))
+        .max(0.001);
     let dest = Rect::from_center_size(area.center(), Vec2::new(iw * s, ih * s));
     (dest, s)
 }
@@ -321,12 +330,14 @@ pub(crate) fn move_window_to_output(
         let (msize, mpos) = (m.size(), m.position());
         let phys_w = info.width as f64 * info.scale as f64;
         let phys_h = info.height as f64 * info.scale as f64;
-        if (phys_w - msize.width as f64).abs() <= 2.0
-            && (phys_h - msize.height as f64).abs() <= 2.0
+        if (phys_w - msize.width as f64).abs() <= 2.0 && (phys_h - msize.height as f64).abs() <= 2.0
         {
             s += 10.0;
         }
-        let (ox, oy) = (info.x as f64 * info.scale as f64, info.y as f64 * info.scale as f64);
+        let (ox, oy) = (
+            info.x as f64 * info.scale as f64,
+            info.y as f64 * info.scale as f64,
+        );
         if (ox - mpos.x as f64).abs() <= 2.0 && (oy - mpos.y as f64).abs() <= 2.0 {
             s += 5.0;
         }
@@ -357,7 +368,6 @@ pub(crate) fn decode_png_rgba(bytes: Vec<u8>) -> Result<(usize, usize, Vec<u8>)>
 mod tests {
     use super::*;
 
-
     /// The crop must be the exact inverse of the contain-fit display: for
     /// any window/snapshot aspect and scale, mapping the drawn box into
     /// snapshot pixels and back through the display transform must round-trip.
@@ -378,20 +388,47 @@ mod tests {
             // letterbox bars clamps to the image edge — also correct, but not
             // round-trippable).
             let drag = Rect::from_min_max(
-                Pos2::new(fit.min.x + fit.width() * 0.1, fit.min.y + fit.height() * 0.1),
-                Pos2::new(fit.min.x + fit.width() * 0.5, fit.min.y + fit.height() * 0.4),
+                Pos2::new(
+                    fit.min.x + fit.width() * 0.1,
+                    fit.min.y + fit.height() * 0.1,
+                ),
+                Pos2::new(
+                    fit.min.x + fit.width() * 0.5,
+                    fit.min.y + fit.height() * 0.4,
+                ),
             );
             let crop = snapshot_crop_rect(drag, window, snap.0, snap.1);
-            assert!(crop[2] > crop[0] && crop[3] > crop[1], "{win:?} {snap:?} {crop:?}");
+            assert!(
+                crop[2] > crop[0] && crop[3] > crop[1],
+                "{win:?} {snap:?} {crop:?}"
+            );
             // Back through the display transform.
             let back = Rect::from_min_max(
-                Pos2::new(fit.min.x + crop[0] as f32 * s, fit.min.y + crop[1] as f32 * s),
-                Pos2::new(fit.min.x + crop[2] as f32 * s, fit.min.y + crop[3] as f32 * s),
+                Pos2::new(
+                    fit.min.x + crop[0] as f32 * s,
+                    fit.min.y + crop[1] as f32 * s,
+                ),
+                Pos2::new(
+                    fit.min.x + crop[2] as f32 * s,
+                    fit.min.y + crop[3] as f32 * s,
+                ),
             );
-            assert!((back.left() - drag.left()).abs() < 1.0, "{win:?} {snap:?} {back:?}");
-            assert!((back.top() - drag.top()).abs() < 1.0, "{win:?} {snap:?} {back:?}");
-            assert!((back.right() - drag.right()).abs() < 1.5, "{win:?} {snap:?} {back:?}");
-            assert!((back.bottom() - drag.bottom()).abs() < 1.5, "{win:?} {snap:?} {back:?}");
+            assert!(
+                (back.left() - drag.left()).abs() < 1.0,
+                "{win:?} {snap:?} {back:?}"
+            );
+            assert!(
+                (back.top() - drag.top()).abs() < 1.0,
+                "{win:?} {snap:?} {back:?}"
+            );
+            assert!(
+                (back.right() - drag.right()).abs() < 1.5,
+                "{win:?} {snap:?} {back:?}"
+            );
+            assert!(
+                (back.bottom() - drag.bottom()).abs() < 1.5,
+                "{win:?} {snap:?} {back:?}"
+            );
         }
     }
 
@@ -427,7 +464,11 @@ mod tests {
                 assert!(
                     (got - want).abs() < 0.05,
                     "output {i} ({:?}) aspect mismatch: captured {}x{} vs logical {}x{}",
-                    info.name, cap.width, cap.height, info.width, info.height
+                    info.name,
+                    cap.width,
+                    cap.height,
+                    info.width,
+                    info.height
                 );
             }
         }

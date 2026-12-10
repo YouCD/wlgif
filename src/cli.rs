@@ -23,7 +23,7 @@ pub const CUSTOM_VERSION: &str = const_format::formatcp!("{PKG_VERSION}+{BUILD_R
 
 \x1b[1mDependencies:\x1b[0m
   native (wlroots):  ffmpeg only (Sway, Hyprland, niri, ...)
-  wf-recorder:       slurp, wf-recorder, ffmpeg
+  wf-recorder:       wf-recorder, ffmpeg
   portal:            xdg-desktop-portal, pipewire, gstreamer")]
 pub struct Args {
     /// Recording backend (auto-detected if not specified)
@@ -63,10 +63,12 @@ pub struct Args {
     pub quiet: bool,
 
     /// Launch the graphical interface
+    #[cfg(feature = "gui")]
     #[arg(long)]
     pub gui: bool,
 
     /// Launch the GUI directly in screenshot mode (with --gui)
+    #[cfg(feature = "gui")]
     #[arg(short = 's', long)]
     pub shot: bool,
 }

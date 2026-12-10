@@ -13,7 +13,6 @@ pub struct Captured {
     pub pixels: Vec<u8>,
 }
 
-
 ///
 /// Fails (instead of panicking) for formats this converter doesn't handle,
 /// e.g. the 24-bit `Xb24`/`Xa24` some compositors offer; callers report the

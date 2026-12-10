@@ -18,7 +18,7 @@ impl WlrBackend {
     }
 }
 
-const DEPS: &[&str] = &["slurp", "wf-recorder", "ffmpeg"];
+const DEPS: &[&str] = &["wf-recorder", "ffmpeg"];
 
 impl Backend for WlrBackend {
     fn name(&self) -> &'static str {

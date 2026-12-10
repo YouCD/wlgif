@@ -1,6 +1,6 @@
-mod backend;
 #[cfg(feature = "gui")]
 mod annotate;
+mod backend;
 mod cli;
 mod config;
 mod converter;
@@ -10,6 +10,7 @@ mod gui;
 mod output;
 mod region;
 mod screenshot;
+mod select;
 
 use anyhow::{Context, Result, bail};
 use cli::Args;
@@ -38,7 +39,7 @@ fn get_region(args: &Args) -> Result<Option<Region>> {
             // Portal backend uses its own selection UI
             Ok(None)
         }
-        None => Ok(Some(region::select_interactive(args.quiet)?)),
+        None => Ok(Some(select::select_interactive(args.quiet)?)),
     }
 }
 
@@ -51,6 +52,7 @@ fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("failed to run GUI: {e:?}"))?;
         return Ok(());
     }
+    #[cfg(feature = "gui")]
     if args.shot {
         bail!("-s/--shot 只在 --gui 模式下有效");
     }
@@ -62,8 +64,12 @@ fn main() -> Result<()> {
         .clone()
         .unwrap_or_else(|| config::default_output("gif"));
 
-    config::ensure_output_parent(&out_path)
-        .with_context(|| format!("failed to create output directory for {}", out_path.display()))?;
+    config::ensure_output_parent(&out_path).with_context(|| {
+        format!(
+            "failed to create output directory for {}",
+            out_path.display()
+        )
+    })?;
 
     validate_output(&out_path)?;
 
@@ -116,13 +122,7 @@ fn main() -> Result<()> {
     }
 
     converter::to_gif(
-        &video,
-        &out_path,
-        args.fps,
-        args.width,
-        !args.fast,
-        args.quiet,
-        None,
+        &video, &out_path, args.fps, args.width, !args.fast, args.quiet, None,
     )?;
 
     if args.keep_video {

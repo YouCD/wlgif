@@ -105,9 +105,11 @@ pub(crate) struct ShotImage {
     pub(crate) rgba: Vec<u8>,
 }
 
+/// Fixed column widths so all slider rows align: label column then track.
+pub(crate) const SLIDER_LABEL_W: f32 = 64.0;
+pub(crate) const SLIDER_W: f32 = 170.0;
 
 impl WlgifApp {
-
     pub(crate) fn new(
         cc: &eframe::CreationContext<'_>,
         output_default: Option<PathBuf>,
@@ -209,10 +211,18 @@ impl WlgifApp {
     pub(crate) fn slider_cell(
         ui: &mut egui::Ui,
         enabled: bool,
-        width: f32,
+        label: &str,
         slider: egui::Slider<'_>,
     ) -> egui::Response {
-        let size = egui::vec2(width, ui.spacing().interact_size.y);
+        // egui's `Slider::text` draws the label *after* the track; add it in
+        // front instead. Both label and track get fixed widths so every row
+        // lines up in the same two columns.
+        let height = ui.spacing().interact_size.y;
+        ui.add_sized(
+            [SLIDER_LABEL_W, height],
+            egui::Label::new(RichText::new(label).weak()),
+        );
+        let size = egui::vec2(SLIDER_W, height);
         ui.allocate_ui_with_layout(
             size,
             egui::Layout::left_to_right(egui::Align::Center),
@@ -220,5 +230,4 @@ impl WlgifApp {
         )
         .inner
     }
-
 }

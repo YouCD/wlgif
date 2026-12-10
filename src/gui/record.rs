@@ -3,7 +3,6 @@
 use super::*;
 
 impl WlgifApp {
-
     /// Decode a PNG into a single preview frame.
     pub(crate) fn decode_png_preview(bytes: &[u8]) -> Option<PreviewFrames> {
         let (w, h, rgba) = decode_png_rgba(bytes.to_vec()).ok()?;
@@ -188,8 +187,12 @@ pub(crate) fn record_and_convert(
     stop: &Arc<AtomicBool>,
     job: &Arc<Mutex<JobState>>,
 ) -> Result<()> {
-    crate::config::ensure_output_parent(&params.output)
-        .with_context(|| format!("failed to create output directory for {}", params.output.display()))?;
+    crate::config::ensure_output_parent(&params.output).with_context(|| {
+        format!(
+            "failed to create output directory for {}",
+            params.output.display()
+        )
+    })?;
 
     let backend = match &params.backend_name {
         Some(name) => backend::by_name(name)?,
@@ -299,5 +302,4 @@ mod tests {
         assert_eq!((frames[0].0, frames[0].1), (4, 3));
         assert_eq!(&frames[0].2[0..4], [10, 20, 30, 255]);
     }
-
 }

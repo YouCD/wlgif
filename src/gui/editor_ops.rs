@@ -4,15 +4,15 @@ use super::fonts::find_cjk_font;
 use super::*;
 
 pub(crate) const PALETTE: [[u8; 4]; 9] = [
-    [235, 54, 49, 255],  // 红
-    [255, 152, 0, 255],  // 橙
-    [255, 214, 0, 255],  // 黄
-    [76, 175, 80, 255],  // 绿
-    [0, 188, 212, 255],  // 青
-    [33, 150, 243, 255], // 蓝
-    [156, 39, 176, 255], // 紫
+    [235, 54, 49, 255],   // 红
+    [255, 152, 0, 255],   // 橙
+    [255, 214, 0, 255],   // 黄
+    [76, 175, 80, 255],   // 绿
+    [0, 188, 212, 255],   // 青
+    [33, 150, 243, 255],  // 蓝
+    [156, 39, 176, 255],  // 紫
     [255, 255, 255, 255], // 白
-    [0, 0, 0, 255],      // 黑
+    [0, 0, 0, 255],       // 黑
 ];
 
 /// Decoded animation for the in-app preview: RGBA frames as;
@@ -142,7 +142,8 @@ impl WlgifApp {
                 } else if dx < 3.0 && dy < 3.0 {
                     return;
                 }
-                self.shapes.push(AnnShape::new(t, vec![a, b], color, self.stroke_w));
+                self.shapes
+                    .push(AnnShape::new(t, vec![a, b], color, self.stroke_w));
             }
         }
         self.redo_stack.clear();
@@ -198,10 +199,7 @@ impl WlgifApp {
             }
             Tool::Line => {
                 if s.points.len() >= 2 {
-                    painter.line_segment(
-                        [ts(s.points[0]), ts(s.points[1])],
-                        Stroke::new(w, color),
-                    );
+                    painter.line_segment([ts(s.points[0]), ts(s.points[1])], Stroke::new(w, color));
                 }
             }
             Tool::Pencil => {
@@ -292,21 +290,21 @@ impl WlgifApp {
             };
             return;
         }
-        let img =
-            match image::RgbaImage::from_raw(self.edit_w as u32, self.edit_h as u32, rendered) {
-                Some(i) => i,
-                None => {
-                    *self.job.lock().unwrap() = JobState {
-                        phase: Phase::Error,
-                        started: Instant::now(),
-                        duration: 0.0,
-                        progress: 0.0,
-                        message: "标注渲染失败".to_owned(),
-                        output: None,
-                    };
-                    return;
-                }
-            };
+        let img = match image::RgbaImage::from_raw(self.edit_w as u32, self.edit_h as u32, rendered)
+        {
+            Some(i) => i,
+            None => {
+                *self.job.lock().unwrap() = JobState {
+                    phase: Phase::Error,
+                    started: Instant::now(),
+                    duration: 0.0,
+                    progress: 0.0,
+                    message: "标注渲染失败".to_owned(),
+                    output: None,
+                };
+                return;
+            }
+        };
         match img.save(&output) {
             Ok(()) => {
                 *self.job.lock().unwrap() = JobState {

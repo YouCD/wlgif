@@ -52,8 +52,8 @@ impl WlgifApp {
             Self::slider_cell(
                 ui,
                 true,
-                110.0,
-                egui::Slider::new(&mut self.stroke_w, 1.0..=24.0).text("粗细"),
+                "粗细",
+                egui::Slider::new(&mut self.stroke_w, 1.0..=24.0),
             );
             ui.separator();
             if ui
@@ -95,9 +95,8 @@ impl WlgifApp {
         let ih = self.edit_h.max(1) as f32;
         let scale = (area.width() / iw).min(area.height() / ih).max(0.001);
         let dest = Rect::from_center_size(area.center(), Vec2::new(iw * scale, ih * scale));
-        let to_screen = |p: [f32; 2]| {
-            Pos2::new(dest.min.x + p[0] * scale, dest.min.y + p[1] * scale)
-        };
+        let to_screen =
+            |p: [f32; 2]| Pos2::new(dest.min.x + p[0] * scale, dest.min.y + p[1] * scale);
 
         // Preview texture (base + committed blurs), loaded once.
         if self.img_tex.is_none() && !self.edit_rgba.is_empty() {
@@ -149,9 +148,8 @@ impl WlgifApp {
             let mut buf = std::mem::take(&mut self.text_buf);
             let size = (annotate::text_size(self.stroke_w) * scale).max(8.0);
             let font = FontId::proportional(size);
-            let galley = ctx.fonts_mut(|f| {
-                f.layout_no_wrap(buf.clone(), font.clone(), Color32::WHITE)
-            });
+            let galley =
+                ctx.fonts_mut(|f| f.layout_no_wrap(buf.clone(), font.clone(), Color32::WHITE));
             let anchor = to_screen(tp);
             let box_size = Vec2::new(
                 galley.size().x.max(60.0) + 12.0,
@@ -173,19 +171,15 @@ impl WlgifApp {
     }
 
     /// Pointer and keyboard handling for the annotation canvas.
-    fn handle_annotate_input(
-        &mut self,
-        ui: &mut egui::Ui,
-        area: Rect,
-        dest: Rect,
-        scale: f32,
-    ) {
+    fn handle_annotate_input(&mut self, ui: &mut egui::Ui, area: Rect, dest: Rect, scale: f32) {
         let ctx = ui.ctx();
         let (iw, ih) = (self.edit_w.max(1) as f32, self.edit_h.max(1) as f32);
-        let to_image = move |p: Pos2| [
-            ((p.x - dest.min.x) / scale).clamp(0.0, iw - 1.0),
-            ((p.y - dest.min.y) / scale).clamp(0.0, ih - 1.0),
-        ];
+        let to_image = move |p: Pos2| {
+            [
+                ((p.x - dest.min.x) / scale).clamp(0.0, iw - 1.0),
+                ((p.y - dest.min.y) / scale).clamp(0.0, ih - 1.0),
+            ]
+        };
 
         let editing_text = self.text_pos.is_some();
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -202,9 +196,7 @@ impl WlgifApp {
             return;
         }
         if !editing_text {
-            if ctx
-                .input(|i| i.modifiers.command && i.key_pressed(Key::Z) && !i.modifiers.shift)
-            {
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z) && !i.modifiers.shift) {
                 self.undo();
                 return;
             }
@@ -221,8 +213,7 @@ impl WlgifApp {
         // Only pointer events inside the canvas count: a press on a toolbar
         // button must not start drawing (the tool switch happens on release).
         let on_canvas = pos.is_some_and(|p| area.contains(p));
-        let pressed =
-            ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary)) && on_canvas;
+        let pressed = ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary)) && on_canvas;
         let down = ctx.input(|i| i.pointer.button_down(PointerButton::Primary)) && on_canvas;
         let released = ctx.input(|i| i.pointer.button_released(PointerButton::Primary));
 
@@ -273,7 +264,10 @@ impl WlgifApp {
             self.drag = Some((ip, ip));
             self.drag_points = vec![ip];
         }
-        if down && self.drag.is_some() && let Some(p) = pos {
+        if down
+            && self.drag.is_some()
+            && let Some(p) = pos
+        {
             let ip = to_image(p);
             if let Some((_, last)) = self.drag.as_mut() {
                 *last = ip;

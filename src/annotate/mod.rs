@@ -9,8 +9,8 @@ mod blur;
 mod raster;
 
 pub use blur::{BLUR_SIGMA, blur_rect, gaussian_blur_rect};
-pub use raster::text_size;
 use raster::draw_shape;
+pub use raster::text_size;
 
 /// Annotation tools.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,7 +81,6 @@ impl Shape {
         }
     }
 }
-
 
 /// Translate every point by `(dx, dy)` — a shape move must preserve its
 /// size, so each point shifts by the same delta (never overwrite them all
@@ -198,7 +197,15 @@ mod tests {
     #[test]
     fn arrow_head_is_filled() {
         let mut buf = blank(60, 60);
-        draw_arrow(&mut buf, 60, 60, [5.0, 5.0], [50.0, 50.0], [255, 255, 255, 255], 3.0);
+        draw_arrow(
+            &mut buf,
+            60,
+            60,
+            [5.0, 5.0],
+            [50.0, 50.0],
+            [255, 255, 255, 255],
+            3.0,
+        );
         // Somewhere inside the head triangle must be white.
         let mut found = false;
         for py in 40..55 {

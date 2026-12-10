@@ -5,7 +5,6 @@ use super::*;
 
 const MIN_DRAG: f32 = 8.0;
 
-
 impl WlgifApp {
     pub(crate) fn set_region(&mut self, region: Option<Region>) {
         self.region = region;
@@ -68,14 +67,18 @@ impl WlgifApp {
         }
     }
 
-
     /// Snapshot the screen and open the selection overlay.
     ///
     /// Keeps the screencopy session alive (`self.capture`) so the overlay can
     /// be switched to other outputs while selecting. Every capture goes
     /// through the native wayland-client screencopy path; if the live session
     /// fails we fall back to a pre-window snapshot from the same path.
-    pub(crate) fn start_selection(&mut self, frame: &eframe::Frame, ctx: &egui::Context, use_preset: bool) {
+    pub(crate) fn start_selection(
+        &mut self,
+        frame: &eframe::Frame,
+        ctx: &egui::Context,
+        use_preset: bool,
+    ) {
         self.notice = None;
         self.drag_start = None;
         self.drag_cur = None;
@@ -139,9 +142,11 @@ impl WlgifApp {
                         self.notice =
                             Some("实时截屏不可用，改用启动时快照（Tab 切换输出不可用）".to_owned());
                     }
-                    None => self.notice = Some(format!(
-                        "屏幕截图失败: {e}（合成器需支持 wlr-screencopy 协议，如 niri/sway/Hyprland）"
-                    )),
+                    None => {
+                        self.notice = Some(format!(
+                            "屏幕截图失败: {e}（合成器需支持 wlr-screencopy 协议，如 niri/sway/Hyprland）"
+                        ))
+                    }
                 }
             }
         }

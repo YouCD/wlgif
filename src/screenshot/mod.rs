@@ -21,16 +21,15 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_v1::{self, ZxdgOutputV1},
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
-    zwlr_layer_shell_v1::ZwlrLayerShellV1,
-    zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    zwlr_layer_shell_v1::ZwlrLayerShellV1, zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
 };
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
 };
 
-mod geometry;
 mod format;
+mod geometry;
 mod probe;
 
 pub use format::{Captured, to_rgba8};
@@ -259,8 +258,6 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
             _ => {}
         }
     }
-
-
 }
 
 /// A live screencopy session.
@@ -330,7 +327,6 @@ impl Capture {
     }
 
     /// Which output the pointer currently sits on, without any
-
 
     fn capture(
         &mut self,
@@ -415,8 +411,6 @@ impl Capture {
             pixels,
         })
     }
-
-
 }
 
 /// Create an anonymous `memfd` of `size` bytes for shared memory.

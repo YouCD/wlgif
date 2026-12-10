@@ -3,12 +3,17 @@
 //! the topmost input surface under the pointer. Pure Wayland — no
 //! compositor-specific IPC.
 
-use super::{Capture, State, shm_file};
+#[cfg(feature = "gui")]
+use super::shm_file;
+use super::{Capture, State};
+#[cfg(feature = "gui")]
 use std::os::unix::io::AsFd;
 
+#[cfg(feature = "gui")]
+use wayland_client::protocol::{wl_buffer, wl_shm::Format};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
-    protocol::{wl_buffer, wl_compositor, wl_pointer, wl_region, wl_seat, wl_surface, wl_shm::Format},
+    protocol::{wl_compositor, wl_pointer, wl_region, wl_seat, wl_surface},
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
@@ -130,6 +135,7 @@ impl Capture {
     /// destroyed again right away; on compositors without layer-shell (or
     /// when nothing enters in time) this returns `None` and callers fall
     /// back to another signal.
+    #[cfg(feature = "gui")]
     pub fn pointer_output_index(&mut self) -> Option<usize> {
         let compositor = self.state.compositor.clone()?;
         let shell = self.state.layer_shell.clone()?;
@@ -173,8 +179,15 @@ impl Capture {
             let size = (w as usize) * (h as usize) * 4;
             let file = shm_file(size).ok()?;
             let pool = shm.create_pool(file.as_fd(), size as i32, &qh, ());
-            let buffer =
-                pool.create_buffer(0, w as i32, h as i32, (w * 4) as i32, Format::Argb8888, &qh, ());
+            let buffer = pool.create_buffer(
+                0,
+                w as i32,
+                h as i32,
+                (w * 4) as i32,
+                Format::Argb8888,
+                &qh,
+                (),
+            );
             pool.destroy();
             // Initial commit without a buffer (protocol requirement).
             surface.commit();

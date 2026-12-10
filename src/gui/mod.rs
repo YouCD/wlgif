@@ -32,13 +32,12 @@ use std::sync::{
 };
 use std::time::Instant;
 
-
+mod app;
 mod editor;
 mod editor_ops;
+mod fonts;
 mod overlay;
 mod record;
-mod app;
-mod fonts;
 mod session;
 
 pub(crate) use app::{ShotImage, WlgifApp};
@@ -60,7 +59,11 @@ pub fn run(output_default: Option<&Path>, shot: bool) -> eframe::Result<()> {
     // it — no live re-capture, so the window can never appear in it.
     // The pointer probe (pure Wayland layer-shell trick) hints which output
     // the mouse is on, so the overlay opens on the screen being used.
-    let (preset_shots, preset_hint) = if shot { preset_snapshots() } else { (Vec::new(), None) };
+    let (preset_shots, preset_hint) = if shot {
+        preset_snapshots()
+    } else {
+        (Vec::new(), None)
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("wlgif")
@@ -108,7 +111,6 @@ impl Mode {
     }
 }
 
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     Idle,
@@ -117,7 +119,6 @@ pub(crate) enum Phase {
     Done,
     Error,
 }
-
 
 #[derive(Clone)]
 pub(crate) struct JobState {
@@ -252,14 +253,14 @@ impl eframe::App for WlgifApp {
                 Self::slider_cell(
                     ui,
                     timed,
-                    170.0,
-                    egui::Slider::new(&mut self.fps, 1.0..=60.0).text("fps"),
+                    "fps",
+                    egui::Slider::new(&mut self.fps, 1.0..=60.0),
                 );
                 Self::slider_cell(
                     ui,
                     timed,
-                    200.0,
-                    egui::Slider::new(&mut self.duration, 0.0..=300.0).text("时长（秒）"),
+                    "时长（秒）",
+                    egui::Slider::new(&mut self.duration, 0.0..=300.0),
                 );
             });
             ui.horizontal(|ui| {
@@ -267,8 +268,8 @@ impl eframe::App for WlgifApp {
                 Self::slider_cell(
                     ui,
                     self.mode == Mode::Gif,
-                    200.0,
-                    egui::Slider::new(&mut self.width, 0.0..=1920.0).text("缩放宽度"),
+                    "缩放宽度",
+                    egui::Slider::new(&mut self.width, 0.0..=1920.0),
                 );
                 ui.add_enabled(
                     self.mode == Mode::Gif,
@@ -280,7 +281,6 @@ impl eframe::App for WlgifApp {
                     .weak()
                     .small(),
             );
-
             egui::ComboBox::from_label("后端")
                 .selected_text(&self.backend)
                 .show_ui(ui, |ui| {

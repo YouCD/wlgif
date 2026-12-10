@@ -15,7 +15,7 @@ Screen-to-GIF on Wayland has historically been painful. `wlgif` solves this with
 | Backend | Compositors | How it works | Needs |
 |---------|-------------|--------------|-------|
 | **native** (`--backend wlroots`) | wlroots-based (Sway, Hyprland, niri, dwl, ...) | in-process `zwlr_screencopy` frames piped to ffmpeg | ffmpeg |
-| **wf-recorder** (`--backend wf-recorder`) | wlroots-based | slurp + wf-recorder + ffmpeg | slurp, wf-recorder, ffmpeg |
+| **wf-recorder** (`--backend wf-recorder`) | wlroots-based | wf-recorder + ffmpeg | wf-recorder, ffmpeg |
 | **portal** (`--backend xdg-desktop-portal`) | Any (GNOME, KDE, ...) | XDG Desktop Portal + PipeWire + GStreamer | portal, pipewire, gstreamer |
 
 The backend is auto-detected, preferring the native screencopy backend on
@@ -85,9 +85,9 @@ automatically so Chinese text renders.
   next monitor and `←` to the previous one (the current output's name and
   index are shown); the selection lands in global screen coordinates, so a
   region picked on the second monitor records correctly.
-- **Native selection, no slurp**: the overlay screenshots the screen via the
-  screencopy protocol itself (pure wayland-client, no external helper), so it
-  never shells out to `slurp` or `grim`.
+- **Native selection, no slurp/grim**: selection and screenshots are pure
+  wayland-client (layer-shell overlay + screencopy), in CLI and GUI alike —
+  no `slurp`, no `grim`.
 
 ### Dependencies
 
@@ -104,9 +104,10 @@ capture tools — region capture happens in-process via the
 |------------|---------|
 | ffmpeg | Video sink + GIF encoding |
 
-Note: *interactive* CLI region selection still shells out to `slurp`; pass
-`-g WxH+X+Y` to skip it. The GUI has its own selection overlay and never
-needs `slurp`.
+Note: *interactive* region selection is built in for both CLI and GUI: a
+layer-shell overlay drawn with pure wayland-client (dimmed screen, live
+selection box). Pass `-g WxH+X+Y` to skip it entirely. Compositors without
+layer-shell (GNOME, KDE) need `-g`, the portal backend, or `--gui`.
 
 #### wf-recorder Backend
 
@@ -114,7 +115,6 @@ For wlroots-based compositors (Sway, Hyprland, Niri, dwl, etc.)
 
 | Dependency | Purpose |
 |------------|---------|
-| slurp | Region selection |
 | wf-recorder | Screen capture |
 | ffmpeg | GIF encoding |
 
@@ -210,7 +210,7 @@ Examples:
 
 Dependencies:
   native (wlroots):  ffmpeg only (Sway, Hyprland, niri, ...)
-  wf-recorder:       slurp, wf-recorder, ffmpeg
+  wf-recorder:       wf-recorder, ffmpeg
   portal:            xdg-desktop-portal, pipewire, gstreamer
 ```
 
@@ -234,15 +234,15 @@ Dependencies:
 
 ### Native Screencopy Backend
 
-1. **Region selection**: `slurp` (CLI) or the built-in fullscreen overlay
-   (GUI, multi-monitor capable)
+1. **Region selection**: the built-in layer-shell overlay (CLI and GUI,
+   multi-monitor capable, pure wayland-client)
 2. **Capture**: the compositor's `zwlr_screencopy_manager_v1` delivers
    frames of the selected region in-process
 3. **Encode**: frames are piped to `ffmpeg`
 
 ### wf-recorder Backend
 
-1. **Region selection**: `slurp` draws a selection overlay
+1. **Region selection**: the built-in layer-shell overlay
 2. **Capture**: `wf-recorder` records via the wlroots screencopy protocol
 
 ### Backend Abstraction Layer to Gif
