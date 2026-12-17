@@ -65,9 +65,14 @@ pub fn run(output_default: Option<&Path>, shot: bool) -> eframe::Result<()> {
         (Vec::new(), None)
     };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("wlgif")
-            .with_inner_size([480.0, 440.0]),
+        viewport: egui::ViewportBuilder {
+            // Per-pixel alpha: needed so the clear color can hide this
+            // window completely (Wayland has no hide/minimize request).
+            transparent: Some(true),
+            ..egui::ViewportBuilder::default()
+                .with_title("wlgif")
+                .with_inner_size([480.0, 440.0])
+        },
         ..Default::default()
     };
 
@@ -145,7 +150,49 @@ impl JobState {
 }
 
 impl eframe::App for WlgifApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Fully transparent while hiding (deferred capture / recording):
+        // the window is then invisible to screencopy and to the user.
+        if self.is_hiding() {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            egui::Color32::from_rgba_unmultiplied(12, 12, 12, 255).to_normalized_gamma_f32()
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // Transparent-frame wait: render nothing and clear fully
+        // transparent for a few frames so the capture below sees the
+        // desktop without the GUI in it.
+        if self.pending_capture {
+            self.pending_frames += 1;
+            if self.pending_frames >= 3 {
+                self.pending_capture = false;
+                self.pending_frames = 0;
+                if self.pending_shot {
+                    self.pending_shot = false;
+                    self.start_shot_capture();
+                } else {
+                    self.start_selection(frame, ui.ctx(), false);
+                }
+            } else {
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        // Recording in progress: keep the window invisible (silent apart
+        // from Esc-to-cancel) so the recording never contains the GUI.
+        if self.hide_record {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.stop.store(true, Ordering::SeqCst);
+            }
+            if !matches!(self.job.lock().unwrap().phase, Phase::Recording) {
+                self.hide_record = false;
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
+
         // `-s`: jump straight into region selection. Wait until winit
         // reports the window's monitor — it is `None` on the very first
         // frames (the window is not mapped yet), and without it the output
@@ -223,20 +270,22 @@ impl eframe::App for WlgifApp {
 
             ui.separator();
 
-            // Region selection
+            // Region selection — buttons, current region and the manual
+            // geometry edit all share one row.
             ui.horizontal(|ui| {
                 if ui.button("选择区域…").clicked() {
-                    self.start_selection(frame, ui.ctx(), false);
+                    // Defer to transparent frames first (see ui() top).
+                    self.pending_capture = true;
+                    self.pending_shot = false;
+                    self.pending_frames = 0;
                 }
                 if self.region.is_some() && ui.button("清除").clicked() {
                     self.set_region(None);
                 }
-            });
-            ui.horizontal(|ui| {
                 ui.label(RichText::new("区域").weak());
                 ui.label(self.region_label());
                 if ui
-                    .add(egui::TextEdit::singleline(&mut self.geometry).desired_width(150.0))
+                    .add(egui::TextEdit::singleline(&mut self.geometry).desired_width(120.0))
                     .changed()
                     && !self.geometry.trim().is_empty()
                     && let Ok(r) = Region::from_geometry(self.geometry.trim())

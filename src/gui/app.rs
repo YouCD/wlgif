@@ -57,6 +57,17 @@ pub(crate) struct WlgifApp {
     /// Frames waited for winit to report the window's monitor before the
     /// auto-selection gives up and proceeds anyway.
     pub(crate) auto_select_wait: u32,
+    /// Wayland has no hide/minimize request, so before capturing we make
+    /// this window fully transparent for a few frames: the live capture
+    /// then sees the desktop without the GUI in it.
+    pub(crate) pending_capture: bool,
+    /// Which deferred action the transparent-frame wait leads to: region
+    /// selection or a still screenshot.
+    pub(crate) pending_shot: bool,
+    pub(crate) pending_frames: u32,
+    /// While a recording runs the window stays fully transparent so the
+    /// recording never contains the GUI itself.
+    pub(crate) hide_record: bool,
     /// `-s` clean snapshots of every output taken before the window existed
     /// (aligned with the compositor's output order; `None` where a capture
     /// failed), plus the pointer-probe hint (which output the mouse was on).
@@ -110,6 +121,11 @@ pub(crate) const SLIDER_LABEL_W: f32 = 64.0;
 pub(crate) const SLIDER_W: f32 = 170.0;
 
 impl WlgifApp {
+    /// True while the window must render nothing and clear transparent.
+    pub(crate) fn is_hiding(&self) -> bool {
+        self.pending_capture || self.hide_record
+    }
+
     pub(crate) fn new(
         cc: &eframe::CreationContext<'_>,
         output_default: Option<PathBuf>,
@@ -173,6 +189,10 @@ impl WlgifApp {
             drag_cur: None,
             auto_select: shot,
             auto_select_wait: 0,
+            pending_capture: false,
+            pending_shot: false,
+            pending_frames: 0,
+            hide_record: false,
             preset_shots,
             preset_hint,
             snapshot_crop: None,
